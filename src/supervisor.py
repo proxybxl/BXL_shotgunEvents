@@ -12,6 +12,16 @@
 #                 2. Detects and terminates duplicate shotgunEventDaemon.py
 #                    processes not registered in the pidfile.
 #
+#               Slack: each supervisor run is one *session* in
+#               #log-pipe-triggers (bxl_triggers.common.slack_session):
+#               a parent message edited in place with the live status,
+#               and every lifecycle/watchdog message as a reply in its
+#               thread. Critical replies (crash loop, failed relaunch,
+#               hung daemon, aborted reload) are also broadcast to the
+#               channel and mention the owners. Crash replies carry a
+#               post-mortem built by daemon_health.py (resource
+#               samples, kernel log, log errors, plugin backlogs).
+#
 #               Usage mirrors the daemon's own CLI exactly:
 #                   sudo python3 supervisor.py start|stop|restart|foreground
 #               The mode given here is the mode the child daemon is
@@ -28,6 +38,7 @@ import sys
 import threading
 import time
 
+import daemon_health
 import daemonizer
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -99,6 +110,41 @@ PLUGIN_LAG_CHECK_INTERVAL_SECONDS = 60
 PLUGIN_LAG_WARN_THRESHOLD = 500
 PLUGIN_LAG_CLEAR_THRESHOLD = 100
 
+# Right after a (re)launch the daemon is expected to be behind while it
+# catches up - lag alerts in that window are noise, not news.
+LAG_GRACE_AFTER_LAUNCH_SECONDS = 180
+
+# This many crashes inside CRASH_WINDOW_SECONDS is a crash loop: the
+# reply is broadcast to the channel and mentions the owners.
+CRASH_LOOP_ALERT_COUNT = 3
+
+# Health sampling: a line in the supervisor log every
+# HEALTH_LOG_INTERVAL_SECONDS (history that survives a crash even
+# without Slack), and the processed-event head read from eventIdFile
+# every HEAD_SAMPLE_EVERY_N_CHECKS watchdog checks (for throughput).
+HEALTH_LOG_INTERVAL_SECONDS = 60
+HEAD_SAMPLE_EVERY_N_CHECKS = 6
+
+# Who gets mentioned on critical replies. Override with
+# `owner_emails = a@x, b@y` under [supervisor] in shotgunEventDaemon.conf.
+DEFAULT_OWNER_EMAILS = ("fidel.moreno@boxelstudio.com",)
+
+SESSION_SUPERSEDED_TEXT = (
+    ":black_circle: Session closed: the supervisor started again "
+    "without a clean stop recorded for this session (crash, kill or "
+    "reboot).")
+
+# Parent message status -> (icon, label)
+STATUS_DISPLAY = {
+    "starting": (":large_yellow_circle:", "Daemon starting"),
+    "running": (":large_green_circle:", "Daemon running"),
+    "degraded": (":large_yellow_circle:",
+                 "Daemon running, plugins lagging"),
+    "crash_loop": (":red_circle:", "Daemon crash loop"),
+    "down": (":red_circle:", "Daemon down, relaunch failed"),
+    "stopped": (":black_circle:", "Session ended"),
+}
+
 
 def _log(message: str) -> None:
     """Print a timestamped, immediately-flushed status line.
@@ -128,26 +174,124 @@ def _resolve_site_and_host():
     return site_name, hostname, domain
 
 
-def _notify_slack_async(message: str) -> None:
-    """Send a Slack notification to #log-pipe-triggers on a daemon thread.
+def _slack_session_module():
+    """Return bxl_triggers.common.slack_session, or None.
+
+    None (e.g. an older bxl_triggers clone without it) means every
+    message is posted flat to the channel, as before sessions.
+    """
+    try:
+        from bxl_triggers.common import slack_session
+        return slack_session
+    except Exception as exc:
+        _log(f"slack_session unavailable, flat Slack messages: {exc}")
+        return None
+
+
+def _owner_emails() -> list:
+    """Return the owner emails mentioned on critical replies.
+
+    Read from `owner_emails` under [supervisor] in the daemon conf,
+    falling back to DEFAULT_OWNER_EMAILS.
+    """
+    if os.path.isfile(DAEMON_CONF_FILE):
+        try:
+            cfg = configparser.ConfigParser()
+            cfg.read(DAEMON_CONF_FILE)
+            raw = cfg.get("supervisor", "owner_emails", fallback="")
+            emails = [e.strip() for e in raw.split(",") if e.strip()]
+            if emails:
+                return emails
+        except Exception:
+            pass
+    return list(DEFAULT_OWNER_EMAILS)
+
+
+_owner_mentions_cache = None
+
+
+def _owner_mentions() -> str:
+    """Return Slack mentions (`<@U..>`) for the owners, cached.
+
+    Only a successful lookup is cached, so a Slack hiccup is retried
+    on the next critical reply.
+    """
+    global _owner_mentions_cache
+    if _owner_mentions_cache:
+        return _owner_mentions_cache
+    try:
+        from bxl_triggers.common import slack_msj as bxl_slack
+        ids = [bxl_slack.get_user_id_by_email(e) for e in _owner_emails()]
+    except Exception as exc:
+        _log(f"Could not resolve owner Slack ids: {exc}")
+        return ""
+    mentions = " ".join(f"<@{uid}>" for uid in ids if uid)
+    if mentions:
+        _owner_mentions_cache = mentions
+    return mentions
+
+
+def _post_slack(message: str, broadcast: bool = False,
+                mention_owner: bool = False):
+    """Post to #log-pipe-triggers, in the open session thread if any.
+
+    Blocking; use _notify_slack_async from the lifecycle/watchdog
+    loops.
+
+    Returns:
+        The Slack response (has `ts` when ok), or None.
+    """
+    if mention_owner:
+        mentions = _owner_mentions()
+        if mentions:
+            message = f"{message}\n     • *Owner:* {mentions}"
+    session_mod = _slack_session_module()
+    if session_mod is not None:
+        try:
+            return session_mod.post(
+                message, channel_id=LOG_PIPE_TRIGGERS_CHANNEL_ID,
+                broadcast=broadcast)
+        except Exception as exc:
+            _log(f"Session post failed, trying flat: {exc}")
+    try:
+        from bxl_triggers.common import slack_msj as bxl_slack
+        return bxl_slack.send_slack_message_to_channel(
+            message, LOG_PIPE_TRIGGERS_CHANNEL_ID
+        )
+    except Exception:
+        pass
+    try:
+        import slack_msj as local_slack
+        local_slack.send_slack_message(message)
+    except Exception as exc:
+        _log(f"Slack notification failed: {exc}")
+    return None
+
+
+def _notify_slack_async(message: str, broadcast: bool = False,
+                        mention_owner: bool = False,
+                        on_posted=None) -> None:
+    """Post to Slack (see _post_slack) on a daemon thread.
 
     Never blocks the supervisor's lifecycle or watchdog loops, and never
     raises if Slack is unreachable.
+
+    Args:
+        message: Message text.
+        broadcast: For a thread reply, also show it in the channel.
+        mention_owner: Append the owners' mentions.
+        on_posted: Called with the Slack response once posted ok
+            (e.g. to keep its `ts` for a later edit).
     """
     def _worker():
-        try:
-            from bxl_triggers.common import slack_msj as bxl_slack
-            bxl_slack.send_slack_message_to_channel(
-                message, LOG_PIPE_TRIGGERS_CHANNEL_ID
-            )
+        response = _post_slack(message, broadcast, mention_owner)
+        if on_posted is None:
             return
-        except Exception:
-            pass
         try:
-            import slack_msj as local_slack
-            local_slack.send_slack_message(message)
+            if response and response.get("ok"):
+                on_posted(response)
         except Exception as exc:
-            _log(f"Slack notification failed: {exc}")
+            _log(f"Slack post callback failed: {exc}")
 
     thread = threading.Thread(
         target=_worker, name="SupervisorSlackNotifier", daemon=True
@@ -155,22 +299,135 @@ def _notify_slack_async(message: str) -> None:
     thread.start()
 
 
-def _tail_log_lines(path: str, max_lines: int = 8) -> str:
-    """Return the last `max_lines` non-empty lines from a log file."""
-    if not path or not os.path.isfile(path):
-        return "(log file not found)"
-    try:
-        size = os.path.getsize(path)
-        with open(path, "rb") as fh:
-            if size > 16384:
-                fh.seek(size - 16384)
-            text = fh.read().decode("utf-8", errors="replace")
-        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-        if not lines:
-            return "(log file empty)"
-        return "\n".join(lines[-max_lines:])
-    except Exception as exc:
-        return f"(could not read log: {exc})"
+def _edit_slack_message_async(ts: str, message: str) -> None:
+    """Edit an earlier #log-pipe-triggers message on a daemon thread."""
+    def _worker():
+        try:
+            from bxl_triggers.common import slack_msj as bxl_slack
+            bxl_slack.update_slack_message(
+                message, LOG_PIPE_TRIGGERS_CHANNEL_ID, ts)
+        except Exception as exc:
+            _log(f"Slack edit failed: {exc}")
+
+    threading.Thread(
+        target=_worker, name="SupervisorSlackEditor", daemon=True
+    ).start()
+
+
+def _clock(epoch: float) -> str:
+    """Local HH:MM:SS of an epoch time."""
+    return time.strftime("%H:%M:%S", time.localtime(epoch))
+
+
+def _code_block(lines: list) -> str:
+    """Wrap lines in a Slack code block (no triple backticks inside)."""
+    body = "\n".join(line.replace("```", "'''") for line in lines)
+    return f"```{body}```"
+
+
+def _format_crash_message(
+    crash_no: int,
+    in_window: int,
+    dead_pid,
+    cause: str,
+    report: dict,
+    recovery_line: str,
+    detected_at: float,
+) -> str:
+    """Build the crash reply: what died, why, and the post-mortem.
+
+    Args:
+        crash_no: Crash number within this session.
+        in_window: Crashes within CRASH_WINDOW_SECONDS, this included.
+        dead_pid: PID of the daemon that died.
+        cause: Fallback cause from the watchdog's own observation.
+        report: SupervisorDaemon._build_crash_report() result.
+        recovery_line: Relaunch outcome.
+        detected_at: When the watchdog noticed (epoch).
+    """
+    window_min = CRASH_WINDOW_SECONDS // 60
+    icon = ":sos:" if in_window >= CRASH_LOOP_ALERT_COUNT else (
+        ":rotating_light:")
+    lines = [
+        f"{icon} *Daemon down* · {_clock(detected_at)} — crash "
+        f"#{crash_no} this session ({in_window} in the last "
+        f"{window_min} min)"
+    ]
+
+    facts = f"     • *PID:* `{dead_pid}`"
+    if report.get("lived") is not None:
+        facts += f" · lived `{daemon_health.fmt_duration(report['lived'])}`"
+    if report.get("silence") is not None:
+        facts += (f" · log silent `"
+                  f"{daemon_health.fmt_duration(report['silence'])}` "
+                  f"before detection")
+    lines.append(facts)
+
+    kernel = report.get("kernel") or {}
+    if kernel.get("detail"):
+        lines.append(f"     • *Cause:* {kernel['detail']} · _per kernel log_")
+    else:
+        source = report.get("kernel_source", "unavailable")
+        note = ("no kernel record" if source != "unavailable"
+                else "kernel log unavailable")
+        lines.append(f"     • *Cause:* {cause} ({note})")
+
+    summary = report.get("summary")
+    if summary:
+        last_proc = summary["last"]["process"]
+        n_children = len(last_proc.get("children") or [])
+        lines.append(
+            f"     • *Daemon memory:* `"
+            f"{daemon_health.fmt_kb(summary['first_total_kb'])}` → "
+            f"peak `{daemon_health.fmt_kb(summary['peak_total_kb'])}`"
+            f" (incl. {n_children} worker process(es)) over the last "
+            f"`{daemon_health.fmt_duration(summary['window_s'])}`")
+        host = []
+        if summary.get("min_mem_available_pct") is not None:
+            host.append(
+                f"free memory min `{summary['min_mem_available_pct']:.0f}%`")
+        if summary.get("max_swap_used_pct") is not None:
+            host.append(
+                f"swap used max `{summary['max_swap_used_pct']:.0f}%`")
+        if summary.get("max_psi") is not None:
+            host.append(f"memory pressure max `{summary['max_psi']:.0f}%`")
+        load = summary["last"]["system"].get("load")
+        if load:
+            host.append(f"load `{load[0]:.1f}`")
+        if host:
+            lines.append("     • *Host:* " + " · ".join(host))
+        lines.append(
+            f"     • *Threads / open files (last sample):* "
+            f"`{last_proc.get('threads')}` / `{last_proc.get('fds')}`")
+        if summary.get("events_per_min") is not None:
+            lines.append(
+                f"     • *Throughput:* ~`{summary['events_per_min']:.0f}`"
+                f" events/min")
+    else:
+        lines.append("     • *Daemon memory:* no samples (it died "
+                     "before the first watchdog check)")
+
+    backlogs = report.get("backlogs") or []
+    if backlogs:
+        lines.append("     • *Biggest backlogs:* " + " · ".join(
+            f"`{name}` {count}" for name, count in backlogs))
+    top = report.get("top_processes") or []
+    if top:
+        lines.append("     • *Biggest processes now:* " + " · ".join(
+            f"{cmd} ({pid}) {daemon_health.fmt_kb(rss)}"
+            for pid, rss, cmd in top))
+    lines.append(f"     • *Recovery:* {recovery_line}")
+
+    if kernel.get("lines"):
+        lines.append("     *Kernel log:*\n" + _code_block(kernel["lines"]))
+    log = report.get("log") or {}
+    if log.get("problem_lines"):
+        lines.append("     *Last warnings/errors in the daemon log:*\n"
+                     + _code_block(log["problem_lines"]))
+    elif log.get("last_lines"):
+        lines.append("     *Last daemon log lines (no errors):*\n"
+                     + _code_block(log["last_lines"][-4:]))
+    return "\n".join(lines)
 
 
 def _pid_is_alive(pid: int) -> bool:
@@ -419,6 +676,34 @@ class SupervisorDaemon(daemonizer.Daemon):
         self._last_lag_check_time = 0.0
         self._lagging_plugins_alerted = set()
         self._event_id_file = _resolve_event_id_file()
+
+        # Post-mortem data (see daemon_health.py)
+        self._sampler = daemon_health.ResourceSampler()
+        self._checks_done = 0
+        self._last_head_event_id = None
+        self._last_health_log_time = 0.0
+
+        # Slack session (see bxl_triggers.common.slack_session). The
+        # counters belong to the session whose parent is _session_ts:
+        # a newer session (e.g. a release opened by the autopull
+        # trigger) resets them.
+        self._session_ts = None
+        self._session_title = None
+        self._session_started_at = time.time()
+        self._session_crashes = 0
+        self._session_reloads = 0
+        self._last_incident = None  # (epoch, short text)
+        self._last_launch_ok = True
+        self._crash_loop_alerted = False
+        self._stopped = False
+        self._parent_text_sent = None
+        self._parent_lock = threading.Lock()
+
+        # Open lag alert replies, edited when their plugins recover:
+        # plugin name -> alert dict (see _check_plugin_cursor_lag).
+        self._lag_alerts = {}
+        self._lag_lock = threading.Lock()
+
         super(SupervisorDaemon, self).__init__(
             "shotgunEventSupervisor",
             SUPERVISOR_PID_FILE,
@@ -470,7 +755,9 @@ class SupervisorDaemon(daemonizer.Daemon):
                 cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
             ).wait(timeout=DAEMON_START_CONFIRM_TIMEOUT_SECONDS)
             self._daemon_proc = None
-            return self._confirm_daemon_started()
+            started = self._confirm_daemon_started()
+            self._after_launch(started)
+            return started
         else:
             # foreground mode never detaches - it stays alive as our own
             # child for as long as the daemon runs.
@@ -482,11 +769,23 @@ class SupervisorDaemon(daemonizer.Daemon):
                     f"foreground mode (code {self._daemon_proc.returncode})."
                 )
                 self._tracked_daemon_pid = None
+                self._after_launch(False)
                 return False
             self._tracked_daemon_pid = self._daemon_proc.pid
             self._last_launch_time = time.time()
             self._lagging_plugins_alerted.clear()
+            self._after_launch(True)
             return True
+
+    def _after_launch(self, started: bool) -> None:
+        """Bookkeeping after every launch attempt.
+
+        Lag tracking restarts from zero with the new process, so any
+        lag alert still open is closed (edited) instead of being left
+        waiting for a "recovered" that will never come.
+        """
+        self._last_launch_ok = started
+        self._close_lag_alerts("lag tracking reset by daemon relaunch")
 
     def _confirm_daemon_started(self) -> bool:
         """Poll for a live daemon pidfile after a `start` launch.
@@ -648,8 +947,11 @@ class SupervisorDaemon(daemonizer.Daemon):
 
     def _reload_child(self) -> None:
         """Stop and relaunch the daemon in its original mode."""
-        site_name, hostname, _ = _resolve_site_and_host()
         with self._lifecycle_lock:
+            reload_started = time.time()
+            # A release may have opened its own session before sending
+            # SIGHUP: adopt it so these replies land in its thread.
+            self._sync_session()
             old_pid = self._tracked_daemon_pid or _read_pid_file(DAEMON_PID_FILE)
             _log(f"Reloading daemon (current pid={old_pid}).")
             if not self._stop_child():
@@ -661,32 +963,43 @@ class SupervisorDaemon(daemonizer.Daemon):
                     "again once the old process is confirmed gone."
                 )
                 _log(msg)
+                self._last_incident = (time.time(), "reload aborted")
                 _notify_slack_async(
-                    f":x: *[Supervisor] Reload aborted on {site_name}* "
-                    f"(`{hostname}`)\n"
-                    f"     • Could not confirm previous daemon (pid `{old_pid}`) "
-                    f"stopped."
+                    f":x: *Reload aborted* · {_clock(time.time())}\n"
+                    f"     • Could not confirm the previous daemon (pid "
+                    f"`{old_pid}`) stopped, so no replacement was "
+                    f"launched: the old code keeps running.\n"
+                    f"     • Check `ps aux | grep shotgunEventDaemon`, "
+                    f"then send SIGHUP to the supervisor again.",
+                    broadcast=True, mention_owner=True,
                 )
+                self._refresh_parent()
                 return
 
             started = self._launch_child()
             new_pid = self._tracked_daemon_pid
+            took = daemon_health.fmt_duration(time.time() - reload_started)
             if started:
+                self._session_reloads += 1
                 _log(f"Reload complete (old pid={old_pid} -> new pid={new_pid}).")
                 _notify_slack_async(
-                    f":white_check_mark: *[Supervisor] Daemon reloaded on "
-                    f"{site_name}* (`{hostname}`)\n"
-                    f"     • *Previous PID:* `{old_pid}` -> *New PID:* `{new_pid}`"
+                    f":arrows_counterclockwise: *Daemon reloaded* (SIGHUP)"
+                    f" · {_clock(time.time())} in `{took}`\n"
+                    f"     • *PID:* `{old_pid}` → `{new_pid}`"
                 )
             else:
                 _log("Reload failed: daemon did not confirm running after start.")
+                self._last_incident = (time.time(), "reload failed")
                 _notify_slack_async(
-                    f":rotating_light: *[Supervisor] Reload failed on "
-                    f"{site_name}* (`{hostname}`)\n"
-                    f"     • Previous PID `{old_pid}` stopped, but new daemon "
-                    f"did not confirm running within "
-                    f"{DAEMON_START_CONFIRM_TIMEOUT_SECONDS}s."
+                    f":rotating_light: *Reload failed* · "
+                    f"{_clock(time.time())}\n"
+                    f"     • Previous PID `{old_pid}` stopped, but the new "
+                    f"daemon did not confirm running within "
+                    f"`{DAEMON_START_CONFIRM_TIMEOUT_SECONDS}s` (the "
+                    f"watchdog keeps retrying).",
+                    broadcast=True, mention_owner=True,
                 )
+            self._refresh_parent()
 
     def _watchdog_loop(self) -> None:
         """Background watchdog thread running alongside the supervisor.
@@ -720,6 +1033,13 @@ class SupervisorDaemon(daemonizer.Daemon):
                 _log(f"Watchdog check error: {exc}")
             finally:
                 self._lifecycle_lock.release()
+
+            # Only edits Slack when the status text actually changed
+            # (e.g. a crash loop window expiring).
+            try:
+                self._refresh_parent()
+            except Exception as exc:
+                _log(f"Session parent refresh error: {exc}")
 
     def _watchdog_check_once(self) -> None:
         """Perform a single watchdog check under `self._lifecycle_lock`."""
@@ -788,8 +1108,8 @@ class SupervisorDaemon(daemonizer.Daemon):
                 self._tracked_daemon_pid = keep_pid
 
                 _notify_slack_async(
-                    f":warning: *[Supervisor Watchdog] Duplicate daemon "
-                    f"terminated on {site_name}* (`{hostname}`)\n"
+                    f":warning: *Duplicate daemon terminated* · "
+                    f"{_clock(time.time())}\n"
                     f"     • *Kept PID (in pidfile):* `{keep_pid}`\n"
                     f"     • *Terminated duplicate PID(s):* `{terminated}`"
                 )
@@ -844,18 +1164,28 @@ class SupervisorDaemon(daemonizer.Daemon):
             t for t in self._crash_timestamps if (now - t) < CRASH_WINDOW_SECONDS
         ]
         self._crash_timestamps.append(now)
-        attempt_num = len(self._crash_timestamps)
+        in_window = len(self._crash_timestamps)
+        if in_window == 1:
+            self._crash_loop_alerted = False
+        self._session_crashes += 1
+        crash_no = self._session_crashes
         backoff_idx = min(
-            attempt_num - 1, len(CRASH_BACKOFF_SCHEDULE_SECONDS) - 1
+            in_window - 1, len(CRASH_BACKOFF_SCHEDULE_SECONDS) - 1
         )
         backoff_sec = CRASH_BACKOFF_SCHEDULE_SECONDS[backoff_idx]
 
-        log_tail = _tail_log_lines(DAEMON_LOG_FILE, max_lines=6)
         _log(
             f"[Watchdog] Daemon (pid={dead_pid}) is NOT running! "
-            f"Cause: {cause}. Relaunch attempt #{attempt_num} "
+            f"Cause: {cause}. Crash #{crash_no} this session, "
+            f"{in_window} in the last {CRASH_WINDOW_SECONDS}s "
             f"(backoff={backoff_sec}s)."
         )
+        # Gathered before relaunching: the new daemon would overwrite
+        # the log tail and the eventIdFile backlogs.
+        report = self._build_crash_report(dead_pid, now)
+        kernel_detail = (report.get("kernel") or {}).get("detail")
+        _log(f"[Watchdog] Post-mortem: {kernel_detail or cause}")
+        self._last_incident = (now, self._short_cause(report, cause))
 
         if backoff_sec > 0:
             time.sleep(backoff_sec)
@@ -865,26 +1195,80 @@ class SupervisorDaemon(daemonizer.Daemon):
         restarted = self._launch_child()
         new_pid = self._tracked_daemon_pid
         if restarted:
-            status_line = (
-                f":white_check_mark: *Auto-Restart Succeeded:* "
-                f"new daemon running (`pid={new_pid}`, attempt #{attempt_num})"
+            recovery_line = (
+                f":white_check_mark: relaunched as `pid={new_pid}`"
+                + (f" after `{backoff_sec}s` backoff" if backoff_sec else "")
             )
-            icon = ":rotating_light:"
         else:
-            status_line = (
-                f":x: *Auto-Restart Failed:* daemon did not confirm running "
-                f"(attempt #{attempt_num}; will retry)"
+            recovery_line = (
+                ":x: relaunch failed: the daemon did not confirm running "
+                "(the watchdog keeps retrying)"
             )
-            icon = ":sos:"
+
+        loop_alert = (in_window >= CRASH_LOOP_ALERT_COUNT
+                      and not self._crash_loop_alerted)
+        if loop_alert:
+            self._crash_loop_alerted = True
+        critical = loop_alert or not restarted
 
         _notify_slack_async(
-            f"{icon} *[Supervisor Watchdog] Daemon down detected on "
-            f"{site_name}* (`{hostname}`)\n"
-            f"     • *Previous PID:* `{dead_pid}`\n"
-            f"     • *Cause:* {cause}\n"
-            f"     • *Recovery:* {status_line}\n"
-            f"     • *Last daemon log lines:*\n```{log_tail}```"
+            _format_crash_message(
+                crash_no, in_window, dead_pid, cause, report,
+                recovery_line, now),
+            broadcast=critical,
+            mention_owner=critical,
         )
+        self._refresh_parent()
+
+    def _build_crash_report(self, dead_pid, detected_at: float) -> dict:
+        """Collect the post-mortem of a daemon that just died.
+
+        Args:
+            dead_pid: PID of the dead daemon (may be None).
+            detected_at: When the watchdog noticed (epoch).
+
+        Returns:
+            dict: lived, silence, summary (resource samples), kernel
+            (analyze_kernel_log), kernel_source, log
+            (summarize_log_tail), backlogs, top_processes.
+        """
+        report = {"lived": detected_at - self._last_launch_time}
+        last = self._sampler.last(dead_pid) if dead_pid else None
+        report["summary"] = (
+            self._sampler.summary(dead_pid) if dead_pid else None)
+        children = (last["process"].get("children") if last else []) or []
+
+        source, kernel_text = daemon_health.read_kernel_log(
+            since=self._last_launch_time - 5)
+        report["kernel_source"] = source
+        report["kernel"] = daemon_health.analyze_kernel_log(
+            kernel_text, dead_pid, children,
+            pid_filter_only=(source == "dmesg"))
+
+        log = daemon_health.summarize_log_tail(
+            daemon_health.read_log_tail(DAEMON_LOG_FILE))
+        report["log"] = log
+        report["silence"] = (
+            detected_at - log["last_time"] if log["last_time"] else None)
+
+        plugins = daemon_health.read_event_id_state(self._event_id_file)
+        report["backlogs"] = sorted(
+            ((name, info["backlog"]) for name, info in plugins.items()
+             if info["backlog"]),
+            key=lambda item: item[1], reverse=True)[:3]
+        report["top_processes"] = daemon_health.top_memory_processes(3)
+        return report
+
+    @staticmethod
+    def _short_cause(report: dict, cause: str) -> str:
+        """Few-word cause for the parent message."""
+        verdict = (report.get("kernel") or {}).get("verdict")
+        return {
+            "oom_daemon": "OOM",
+            "oom_child": "OOM (worker)",
+            "oom_other": "OOM elsewhere",
+            "segfault": "segfault",
+        }.get(verdict, "abrupt exit" if "Abrupt" in cause else "stopped")
 
     def _check_daemon_progress(
         self, live_pid: int, site_name: str, hostname: str
@@ -892,6 +1276,8 @@ class SupervisorDaemon(daemonizer.Daemon):
         """Validate that a live daemon process is actually advancing its main
         loop (`eventIdFile` mtime) and check for plugin cursor lag.
         """
+        self._sample_health(live_pid)
+
         event_id_file = self._event_id_file
         if not event_id_file or not os.path.isfile(event_id_file):
             return
@@ -917,10 +1303,38 @@ class SupervisorDaemon(daemonizer.Daemon):
             self._recover_hung_daemon(live_pid, age_sec, site_name, hostname)
             return
 
-        # 2. Periodic plugin cursor lag check (every PLUGIN_LAG_CHECK_INTERVAL_SECONDS)
+        # 2. Periodic plugin cursor lag check (every
+        # PLUGIN_LAG_CHECK_INTERVAL_SECONDS), skipped while a fresh
+        # daemon is still catching up.
+        if uptime_since_launch < LAG_GRACE_AFTER_LAUNCH_SECONDS:
+            return
         if (now - self._last_lag_check_time) >= PLUGIN_LAG_CHECK_INTERVAL_SECONDS:
             self._last_lag_check_time = now
             self._check_plugin_cursor_lag(live_pid, site_name, hostname)
+
+    def _sample_health(self, live_pid: int) -> None:
+        """Sample the live daemon for a possible post-mortem.
+
+        Every watchdog check (5s) records memory/threads/files of the
+        daemon and its workers plus host memory; every
+        HEAD_SAMPLE_EVERY_N_CHECKS it also reads the processed-event
+        head from eventIdFile (throughput), and every
+        HEALTH_LOG_INTERVAL_SECONDS it writes a [Health] line to the
+        supervisor log.
+        """
+        if not live_pid:
+            return
+        self._checks_done += 1
+        if self._checks_done % HEAD_SAMPLE_EVERY_N_CHECKS == 1:
+            plugins = daemon_health.read_event_id_state(self._event_id_file)
+            self._last_head_event_id = daemon_health.head_event_id(plugins)
+        sample = self._sampler.sample(
+            live_pid, head_event_id=self._last_head_event_id)
+        now = time.time()
+        if sample and (now - self._last_health_log_time
+                       >= HEALTH_LOG_INTERVAL_SECONDS):
+            self._last_health_log_time = now
+            _log(f"[Health] {daemon_health.format_health_line(sample)}")
 
     def _recover_hung_daemon(
         self, hung_pid: int, age_sec: float, site_name: str, hostname: str
@@ -929,7 +1343,9 @@ class SupervisorDaemon(daemonizer.Daemon):
         `age_sec` seconds, relaunch it, and alert `#log-pipe-triggers`.
         """
         age_min = age_sec / 60.0
-        log_tail = _tail_log_lines(DAEMON_LOG_FILE, max_lines=6)
+        log = daemon_health.summarize_log_tail(
+            daemon_health.read_log_tail(DAEMON_LOG_FILE))
+        last_sample = self._sampler.last(hung_pid)
         _log(
             f"[Watchdog] Hung daemon main loop detected (pid={hung_pid}): "
             f"{self._event_id_file} has not been updated for {age_min:.1f}m "
@@ -976,30 +1392,40 @@ class SupervisorDaemon(daemonizer.Daemon):
 
         restarted = self._launch_child()
         new_pid = self._tracked_daemon_pid
+        self._session_crashes += 1
+        self._last_incident = (time.time(), "hung main loop")
         if restarted:
             recovery_str = (
-                f":white_check_mark: *Auto-Restart Succeeded:* "
-                f"stopped hung process (`{killed_with}`) and launched "
-                f"new daemon (`pid={new_pid}`)"
+                f":white_check_mark: stopped the hung process "
+                f"(`{killed_with}`) and relaunched as `pid={new_pid}`"
             )
             icon = ":snowflake:"
         else:
             recovery_str = (
-                f":x: *Auto-Restart Failed:* stopped hung process "
-                f"(`{killed_with}`), but new daemon did not confirm running"
+                f":x: stopped the hung process (`{killed_with}`), but the "
+                f"new daemon did not confirm running"
             )
             icon = ":sos:"
 
-        _notify_slack_async(
-            f"{icon} *[Supervisor Watchdog] Hung daemon main loop detected on "
-            f"{site_name}* (`{hostname}`)\n"
-            f"     • *Hung PID:* `{hung_pid}`\n"
-            f"     • *Stall Duration:* `eventIdFile` not updated for "
-            f"`{age_min:.1f} min` (`{int(age_sec)}s`, threshold "
-            f"`{STUCK_EVENT_ID_FILE_SECONDS}s`)\n"
-            f"     • *Recovery:* {recovery_str}\n"
-            f"     • *Last daemon log lines:*\n```{log_tail}```"
-        )
+        lines = [
+            f"{icon} *Hung daemon main loop* · {_clock(time.time())}",
+            f"     • *Hung PID:* `{hung_pid}` · `eventIdFile` not updated "
+            f"for `{age_min:.1f} min` (threshold "
+            f"`{STUCK_EVENT_ID_FILE_SECONDS}s`)",
+        ]
+        if last_sample:
+            lines.append(
+                "     • *Last sample:* "
+                f"`{daemon_health.format_health_line(last_sample)}`")
+        lines.append(f"     • *Recovery:* {recovery_str}")
+        problem_lines = log.get("problem_lines") or log.get("last_lines")
+        if problem_lines:
+            lines.append("     *Last daemon log lines:*\n"
+                         + _code_block(problem_lines))
+        # A hung loop stops all triggers silently: always broadcast.
+        _notify_slack_async("\n".join(lines), broadcast=True,
+                            mention_owner=True)
+        self._refresh_parent()
 
     def _check_plugin_cursor_lag(
         self, live_pid: int, site_name: str, hostname: str
@@ -1074,60 +1500,152 @@ class SupervisorDaemon(daemonizer.Daemon):
 
         if newly_lagging:
             newly_lagging.sort(key=lambda r: r[3], reverse=True)
-            lines = [
-                f"     • `{pname}`: behind by `{lag}` events "
-                f"(cursor `{lid}` vs head `{max_id}`, backlog `{bk}`)"
-                for pname, lid, max_id, lag, bk in newly_lagging[:10]
-            ]
             _log(
                 f"[Watchdog] Plugin cursor lag detected on {site_name}: "
                 f"{[(r[0], r[3]) for r in newly_lagging]}"
             )
-            _notify_slack_async(
-                f":hourglass_flowing_sand: *[Supervisor Watchdog] Plugin cursor "
-                f"lag detected on {site_name}* (`{hostname}`, daemon pid "
-                f"`{live_pid}`)\n"
-                + "\n".join(lines)
-            )
+            self._open_lag_alert(live_pid, newly_lagging)
 
         if recovered:
-            lines = [
-                f"     • `{pname}`: caught up (cursor `{lid}`, behind head by `{lag}`)"
-                for pname, lid, _max_id, lag in recovered[:10]
-            ]
             _log(
                 f"[Watchdog] Plugin cursor lag recovered on {site_name}: "
                 f"{[r[0] for r in recovered]}"
             )
-            _notify_slack_async(
-                f":white_check_mark: *[Supervisor Watchdog] Plugin cursor lag "
-                f"recovered on {site_name}* (`{hostname}`, daemon pid "
-                f"`{live_pid}`)\n"
-                + "\n".join(lines)
-            )
+            self._mark_lag_recovered(recovered)
+
+        if newly_lagging or recovered:
+            self._refresh_parent()
+
+    # ----------------------------------------------------------------
+    # Lag alerts: one reply per detection, edited as plugins recover
+    # ----------------------------------------------------------------
+    def _open_lag_alert(self, live_pid: int, lagging: list) -> None:
+        """Post one lag reply for these plugins, kept for later edits.
+
+        Args:
+            live_pid: The daemon pid.
+            lagging: (name, cursor, head, lag, backlog) tuples.
+        """
+        alert = {
+            "ts": None,
+            "opened_at": time.time(),
+            "pid": live_pid,
+            "lagging": {
+                name: (f"`{name}`: behind by `{lag}` events (cursor "
+                       f"`{lid}` vs head `{head}`, backlog `{bk}`)")
+                for name, lid, head, lag, bk in lagging[:10]
+            },
+            "recovered": {},
+            "closed_note": None,
+            "dirty": False,
+        }
+        with self._lag_lock:
+            for name in alert["lagging"]:
+                self._lag_alerts[name] = alert
+
+        def _keep_ts(response):
+            with self._lag_lock:
+                alert["ts"] = response.get("ts")
+                dirty = alert["dirty"]
+            if dirty:
+                self._edit_lag_alert(alert)
+
+        _notify_slack_async(self._render_lag_alert(alert),
+                            on_posted=_keep_ts)
+
+    def _mark_lag_recovered(self, recovered: list) -> None:
+        """Edit the lag replies whose plugins caught up.
+
+        Args:
+            recovered: (name, cursor, head, lag) tuples.
+        """
+        touched = []
+        with self._lag_lock:
+            for name, lid, _head, lag in recovered:
+                alert = self._lag_alerts.pop(name, None)
+                if alert is None:
+                    continue
+                alert["recovered"][name] = (
+                    f"`{name}`: caught up at {_clock(time.time())} "
+                    f"(cursor `{lid}`, `{lag}` behind head)")
+                if alert not in touched:
+                    touched.append(alert)
+        for alert in touched:
+            self._edit_lag_alert(alert)
+
+    def _close_lag_alerts(self, note: str) -> None:
+        """Close every open lag reply with a note (e.g. on relaunch)."""
+        with self._lag_lock:
+            alerts = []
+            for alert in self._lag_alerts.values():
+                if alert not in alerts:
+                    alerts.append(alert)
+            self._lag_alerts.clear()
+        for alert in alerts:
+            alert["closed_note"] = note
+            self._edit_lag_alert(alert)
+
+    def _edit_lag_alert(self, alert: dict) -> None:
+        """Edit a lag reply, or flag it for when its `ts` arrives."""
+        with self._lag_lock:
+            ts = alert["ts"]
+            if ts is None:
+                alert["dirty"] = True
+                return
+            alert["dirty"] = False
+        _edit_slack_message_async(ts, self._render_lag_alert(alert))
+
+    @staticmethod
+    def _render_lag_alert(alert: dict) -> str:
+        """Text of a lag reply in its current state."""
+        pending = [name for name in alert["lagging"]
+                   if name not in alert["recovered"]]
+        opened = _clock(alert["opened_at"])
+        if not pending:
+            took = daemon_health.fmt_duration(
+                time.time() - alert["opened_at"])
+            header = (f":hourglass_flowing_sand: → :white_check_mark: "
+                      f"*Plugin cursor lag recovered* · detected {opened},"
+                      f" all caught up after `{took}`")
+        elif alert["closed_note"]:
+            header = (f":hourglass_flowing_sand: *Plugin cursor lag* · "
+                      f"detected {opened} — _{alert['closed_note']}_")
+        else:
+            header = (f":hourglass_flowing_sand: *Plugin cursor lag* · "
+                      f"{opened} (daemon pid `{alert['pid']}`)")
+        lines = [header]
+        for name, text in alert["lagging"].items():
+            if name in alert["recovered"]:
+                lines.append(f"     • :white_check_mark: "
+                             f"{alert['recovered'][name]}")
+            else:
+                lines.append(f"     • {text}")
+        return "\n".join(lines)
 
     def _run(self) -> None:
         """Launch the daemon, start the watchdog thread, wait for reload/stop
         signals, then clean up.
         """
         signal.signal(signal.SIGHUP, self._handle_reload)
-        site_name, hostname, _ = _resolve_site_and_host()
 
         with self._lifecycle_lock:
             started = self._launch_child()
 
+        self._open_session()
         if started:
             _notify_slack_async(
-                f":rocket: *[Supervisor] Started on {site_name}* (`{hostname}`)\n"
-                f"     • *Supervisor PID:* `{os.getpid()}`\n"
-                f"     • *Daemon PID:* `{self._tracked_daemon_pid}` "
-                f"(mode: `{self.child_mode}`)"
+                f":rocket: *Supervisor started* · {_clock(time.time())}\n"
+                f"     • *Supervisor PID:* `{os.getpid()}` · *Daemon PID:* "
+                f"`{self._tracked_daemon_pid}` (mode: `{self.child_mode}`)"
             )
         else:
             _notify_slack_async(
-                f":warning: *[Supervisor] Started on {site_name}* (`{hostname}`), "
-                f"but child daemon did not confirm within "
-                f"{DAEMON_START_CONFIRM_TIMEOUT_SECONDS}s (watchdog will retry)."
+                f":warning: *Supervisor started, daemon did not confirm* · "
+                f"{_clock(time.time())}\n"
+                f"     • Not running within "
+                f"`{DAEMON_START_CONFIRM_TIMEOUT_SECONDS}s`; the watchdog "
+                f"keeps retrying.",
+                broadcast=True, mention_owner=True,
             )
 
         watchdog_thread = threading.Thread(
@@ -1146,12 +1664,152 @@ class SupervisorDaemon(daemonizer.Daemon):
         with self._lifecycle_lock:
             self._ensure_child_stopped()
 
-        _notify_slack_async(
-            f":octagonal_sign: *[Supervisor] Stopped cleanly on {site_name}* "
-            f"(`{hostname}`, supervisor pid `{os.getpid()}`)"
-        )
-        # Brief pause so the daemon thread can flush the stop notification
-        time.sleep(1.0)
+        self._close_session()
+
+    # ----------------------------------------------------------------
+    # Slack session (parent message = live status, replies = events)
+    # ----------------------------------------------------------------
+    def _open_session(self) -> None:
+        """Open this run's Slack session (blocking, best effort).
+
+        Without slack_session, or if Slack is down, every message is
+        simply posted flat to the channel.
+        """
+        self._session_started_at = time.time()
+        session_mod = _slack_session_module()
+        if session_mod is None:
+            return
+        try:
+            session = session_mod.SlackSession.open(
+                self._parent_text(),
+                kind="supervisor",
+                channel_id=LOG_PIPE_TRIGGERS_CHANNEL_ID,
+                data={"supervisor_pid": os.getpid()},
+                close_previous_text=SESSION_SUPERSEDED_TEXT,
+            )
+        except Exception as exc:
+            _log(f"Could not open the Slack session: {exc}")
+            return
+        if session is not None:
+            self._session_ts = session.parent_ts
+            self._parent_text_sent = self._parent_text()
+            _log(f"Slack session opened (thread ts {session.parent_ts}).")
+
+    def _sync_session(self):
+        """Adopt a newer session opened by another process.
+
+        The autopull trigger opens a "release" session before sending
+        SIGHUP; from then on this run's counters and parent edits
+        belong to that session.
+
+        Returns:
+            The current SlackSession, or None.
+        """
+        session_mod = _slack_session_module()
+        if session_mod is None:
+            return None
+        try:
+            session = session_mod.current_session()
+        except Exception as exc:
+            _log(f"Could not read the Slack session: {exc}")
+            return None
+        if session is None:
+            return None
+        if session.parent_ts != self._session_ts:
+            _log(f"Adopting Slack session {session.parent_ts} "
+                 f"({session.kind}).")
+            self._session_ts = session.parent_ts
+            self._session_started_at = session.opened_at or time.time()
+            self._session_crashes = 0
+            self._session_reloads = 0
+            self._last_incident = None
+            self._parent_text_sent = None
+        self._session_title = session.data.get("title")
+        return session
+
+    def _status(self) -> str:
+        """Current status key for the parent message."""
+        if self._stopped:
+            return "stopped"
+        if not self._last_launch_ok:
+            return "down"
+        now = time.time()
+        recent = [t for t in self._crash_timestamps
+                  if now - t < CRASH_WINDOW_SECONDS]
+        if len(recent) >= CRASH_LOOP_ALERT_COUNT:
+            return "crash_loop"
+        if self._lagging_plugins_alerted:
+            return "degraded"
+        if not self._tracked_daemon_pid:
+            return "starting"
+        return "running"
+
+    def _parent_text(self) -> str:
+        """Text of the session parent message for the current state."""
+        site_name, hostname, _ = _resolve_site_and_host()
+        icon, label = STATUS_DISPLAY[self._status()]
+        lines = [f"{icon} *{site_name}* · `{hostname}` — {label}"]
+        if self._session_title:
+            lines.append(f"     _{self._session_title}_")
+        since = time.strftime("%m-%d %H:%M",
+                              time.localtime(self._session_started_at))
+        lines.append(
+            f"     • *Since:* {since} · *Daemon PID:* "
+            f"`{self._tracked_daemon_pid}` · *Supervisor PID:* "
+            f"`{os.getpid()}`")
+        restarts = f"     • *Crash restarts:* {self._session_crashes}"
+        if self._last_incident:
+            when, what = self._last_incident
+            restarts += f" (last {_clock(when)}: {what})"
+        restarts += f" · *Reloads:* {self._session_reloads}"
+        lines.append(restarts)
+        if self._lagging_plugins_alerted:
+            names = sorted(self._lagging_plugins_alerted)
+            shown = ", ".join(f"`{n}`" for n in names[:5])
+            more = f" +{len(names) - 5}" if len(names) > 5 else ""
+            lines.append(f"     • *Lagging plugins:* {shown}{more}")
+        if self._stopped:
+            lines.append(
+                f"     • *Ended:* {time.strftime('%m-%d %H:%M')} after "
+                f"`{daemon_health.fmt_duration(time.time() - self._session_started_at)}`")
+        lines.append("     _Details in the thread_ :thread:")
+        return "\n".join(lines)
+
+    def _refresh_parent(self) -> None:
+        """Edit the parent message if its text changed (async)."""
+        if self._session_ts is None:
+            return
+        text = self._parent_text()
+        with self._parent_lock:
+            if text == self._parent_text_sent:
+                return
+            self._parent_text_sent = text
+        _edit_slack_message_async(self._session_ts, text)
+
+    def _close_session(self) -> None:
+        """Last reply and final parent text (blocking, best effort)."""
+        self._stopped = True
+        duration = daemon_health.fmt_duration(
+            time.time() - self._session_started_at)
+        final = (
+            f":octagonal_sign: *Supervisor stopped cleanly* · "
+            f"{_clock(time.time())}\n"
+            f"     • *Session lasted:* `{duration}` · *Crash restarts:* "
+            f"{self._session_crashes} · *Reloads:* {self._session_reloads}")
+        session_mod = _slack_session_module()
+        session = None
+        if session_mod is not None and self._session_ts is not None:
+            try:
+                session = session_mod.current_session()
+            except Exception:
+                session = None
+        if session is None or session.parent_ts != self._session_ts:
+            _post_slack(final)
+            return
+        try:
+            session.close(final_text=final, parent_text=self._parent_text())
+        except Exception as exc:
+            _log(f"Could not close the Slack session: {exc}")
 
     def stop(self) -> None:
         """Stop the supervisor and purge any remaining supervisor or daemon

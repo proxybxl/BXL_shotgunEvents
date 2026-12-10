@@ -1,0 +1,403 @@
+#
+# Copyright (c) 2026 Boxel Studio.
+#
+# :Module: test_supervisor_slack.py
+# :Description: Supervisor post-mortems and Slack session messages:
+#               daemon_health readers/analyzers against a fake /proc
+#               and real-looking kernel/daemon logs, and the
+#               supervisor's crash, crash-loop, lag-alert, reload and
+#               session flows with Slack and the daemon faked.
+#               Runs with plain unittest or pytest.
+#
+# :Author: Fidel Moreno Miranda <fidel.moreno@boxelstudio.com>
+#
+
+# Standard modules
+import os
+import pickle
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+_SRC = os.path.join(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))), "src")
+if _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
+
+import daemon_health  # noqa: E402
+import supervisor  # noqa: E402
+
+KERNEL_OOM_DAEMON = """\
+2026-12-10T10:29:20+0000 centauri kernel: python3 invoked oom-killer: gfp_mask=0x140cca
+2026-12-10T10:29:20+0000 centauri kernel: Out of memory: Killed process 1008274 (python3) total-vm:9000000kB, anon-rss:7800000kB
+2026-12-10T10:29:20+0000 centauri kernel: oom_reaper: reaped process 1008274 (python3), now anon-rss:0kB
+2026-12-10T10:29:20+0000 centauri kernel: usb 1-1: unrelated line
+"""
+
+DAEMON_LOG = """\
+2026-12-10 10:26:39,421 - engine - INFO - Aggregated 13 plugin run sample(s)
+2026-12-10 10:27:00,100 - plugin.BXL_X - ERROR - Something failed
+Traceback (most recent call last):
+  File "x.py", line 1, in <module>
+2026-12-10 10:27:46,974 - engine - INFO - Loading plugin at /srv/a.py
+"""
+
+
+def _write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as handle:
+        handle.write(text)
+
+
+class FakeProcMixin(object):
+    """Builds a minimal fake /proc for a daemon and one worker."""
+
+    def make_proc(self, rss_kb=2000000, child_rss_kb=500000,
+                  avail_kb=4000000):
+        root = os.path.join(self.tmp, "proc")
+        _write(os.path.join(root, "100", "status"),
+               f"Name:\tpython3\nVmHWM:\t{rss_kb + 1000} kB\n"
+               f"VmRSS:\t{rss_kb} kB\nThreads:\t42\n")
+        os.makedirs(os.path.join(root, "100", "fd"), exist_ok=True)
+        for fd in range(3):
+            _write(os.path.join(root, "100", "fd", str(fd)), "")
+        _write(os.path.join(root, "100", "task", "100", "children"),
+               "200 ")
+        _write(os.path.join(root, "200", "status"),
+               f"VmRSS:\t{child_rss_kb} kB\n")
+        _write(os.path.join(root, "meminfo"),
+               f"MemTotal:\t16000000 kB\nMemAvailable:\t{avail_kb} kB\n"
+               f"SwapTotal:\t2000000 kB\nSwapFree:\t500000 kB\n")
+        _write(os.path.join(root, "loadavg"), "3.50 2.00 1.00 2/300 999\n")
+        _write(os.path.join(root, "pressure", "memory"),
+               "some avg10=12.50 avg60=3.00 avg300=1.00 total=1\n"
+               "full avg10=1.00 avg60=0.00 avg300=0.00 total=1\n")
+        return root
+
+
+class DaemonHealthTest(FakeProcMixin, unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="daemon_health_test_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_process_and_system_stats(self):
+        root = self.make_proc()
+        proc = daemon_health.read_process_stats(100, root)
+        self.assertEqual(proc["rss_kb"], 2000000)
+        self.assertEqual(proc["threads"], 42)
+        self.assertEqual(proc["fds"], 3)
+        self.assertEqual(proc["children"], [200])
+        self.assertEqual(proc["children_rss_kb"], 500000)
+        self.assertIsNone(daemon_health.read_process_stats(999, root))
+
+        system = daemon_health.read_system_stats(root)
+        self.assertEqual(system["load"], (3.5, 2.0, 1.0))
+        self.assertEqual(system["psi_some_avg10"], 12.5)
+        self.assertAlmostEqual(daemon_health.mem_available_pct(system), 25)
+        self.assertAlmostEqual(daemon_health.swap_used_pct(system), 75)
+
+    def test_sampler_summary_peak_and_throughput(self):
+        sampler = daemon_health.ResourceSampler(
+            proc_root=self.make_proc(rss_kb=1000000))
+        sampler.sample(100, head_event_id=1000, now=0.0)
+        self.make_proc(rss_kb=7000000, avail_kb=300000)
+        sampler.sample(100, head_event_id=2500, now=120.0)
+        summary = sampler.summary(100)
+        self.assertEqual(summary["peak_total_kb"], 7500000)
+        self.assertEqual(summary["first_total_kb"], 1500000)
+        self.assertEqual(summary["window_s"], 120.0)
+        self.assertAlmostEqual(summary["events_per_min"], 750.0)
+        self.assertLess(summary["min_mem_available_pct"], 2)
+        self.assertIsNone(sampler.summary(555))
+        self.assertIn("rss=6.7 GB",
+                      daemon_health.format_health_line(sampler.last()))
+
+    def test_kernel_oom_of_the_daemon(self):
+        result = daemon_health.analyze_kernel_log(
+            KERNEL_OOM_DAEMON, 1008274, [])
+        self.assertEqual(result["verdict"], "oom_daemon")
+        self.assertIn("OOM killer killed the daemon", result["detail"])
+        self.assertEqual(len(result["lines"]), 3)
+
+    def test_kernel_oom_of_a_worker_and_of_others(self):
+        child = daemon_health.analyze_kernel_log(
+            "kernel: Killed process 555 (python3) total-vm:1kB", 100, [555])
+        self.assertEqual(child["verdict"], "oom_child")
+        other = daemon_health.analyze_kernel_log(
+            "kernel: oom-kill:constraint=CONSTRAINT_NONE,task=nuke,pid=777,"
+            "uid=0", 100, [555])
+        self.assertEqual(other["verdict"], "oom_other")
+        self.assertIn("nuke", other["detail"])
+
+    def test_kernel_segfault_and_pid_filter(self):
+        seg = daemon_health.analyze_kernel_log(
+            "kernel: python3[100]: segfault at 0 ip 00 sp 00 error 4",
+            100, [])
+        self.assertEqual(seg["verdict"], "segfault")
+        filtered = daemon_health.analyze_kernel_log(
+            KERNEL_OOM_DAEMON, 4242, [], pid_filter_only=True)
+        self.assertEqual(filtered["lines"], [])
+        self.assertIsNone(filtered["verdict"])
+
+    def test_log_tail_summary(self):
+        summary = daemon_health.summarize_log_tail(DAEMON_LOG)
+        self.assertEqual(len(summary["problem_lines"]), 2)
+        self.assertIn("ERROR", summary["problem_lines"][0])
+        expected = time.mktime(time.strptime(
+            "2026-12-10 10:27:46", "%Y-%m-%d %H:%M:%S"))
+        self.assertEqual(summary["last_time"], expected)
+
+    def test_event_id_state(self):
+        path = os.path.join(self.tmp, "daemon.id")
+        with open(path, "wb") as handle:
+            pickle.dump({"/srv/plugins": {
+                "A": (500, {1: "x", 2: "y"}),
+                "B": 800,
+                "C": "junk",
+            }}, handle)
+        state = daemon_health.read_event_id_state(path)
+        self.assertEqual(state, {"A": {"cursor": 500, "backlog": 2},
+                                 "B": {"cursor": 800, "backlog": 0}})
+        self.assertEqual(daemon_health.head_event_id(state), 800)
+        self.assertEqual(daemon_health.read_event_id_state(
+            os.path.join(self.tmp, "missing")), {})
+
+    def test_formatting(self):
+        self.assertEqual(daemon_health.fmt_kb(7800000), "7.4 GB")
+        self.assertEqual(daemon_health.fmt_kb(512 * 1024), "512 MB")
+        self.assertEqual(daemon_health.fmt_duration(97), "1m37s")
+        self.assertEqual(daemon_health.fmt_duration(3 * 86400 + 7200),
+                         "3d2h")
+
+
+class _SlackRecorder(object):
+    """Replaces the supervisor's async Slack helpers synchronously."""
+
+    def __init__(self):
+        self.posts = []
+        self.edits = []
+        self._next_ts = 0
+
+    def notify(self, message, broadcast=False, mention_owner=False,
+               on_posted=None):
+        self._next_ts += 1
+        ts = f"{self._next_ts}.0"
+        self.posts.append({"text": message, "broadcast": broadcast,
+                           "mention": mention_owner, "ts": ts})
+        if on_posted is not None:
+            on_posted({"ok": True, "ts": ts})
+
+    def edit(self, ts, message):
+        self.edits.append((ts, message))
+
+
+class SupervisorSlackFlowTest(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="supervisor_slack_test_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.slack = _SlackRecorder()
+        patches = [
+            mock.patch.object(supervisor, "_notify_slack_async",
+                              self.slack.notify),
+            mock.patch.object(supervisor, "_edit_slack_message_async",
+                              self.slack.edit),
+            mock.patch.object(supervisor, "_slack_session_module",
+                              return_value=None),
+            mock.patch.object(supervisor, "CRASH_BACKOFF_SCHEDULE_SECONDS",
+                              (0,)),
+            mock.patch.object(supervisor, "DAEMON_LOG_FILE",
+                              os.path.join(self.tmp, "daemon.log")),
+            mock.patch.object(supervisor, "DAEMON_PID_FILE",
+                              os.path.join(self.tmp, "daemon.pid")),
+            mock.patch.object(supervisor, "_list_running_daemon_pids",
+                              return_value=[]),
+            mock.patch.object(daemon_health, "read_kernel_log",
+                              return_value=("journalctl",
+                                            KERNEL_OOM_DAEMON)),
+            mock.patch.object(daemon_health, "top_memory_processes",
+                              return_value=[(9, 3000000, "nuke")]),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        _write(supervisor.DAEMON_LOG_FILE, DAEMON_LOG)
+
+        self.sup = supervisor.SupervisorDaemon("start")
+        self.sup._event_id_file = os.path.join(self.tmp, "daemon.id")
+        self.sup._session_ts = "100.0"
+        self.next_pid = 1008274
+        self.sup._tracked_daemon_pid = self.next_pid
+        self.sup._last_launch_time = time.time() - 97
+
+        def fake_launch():
+            self.next_pid += 1
+            self.sup._tracked_daemon_pid = self.next_pid
+            self.sup._last_launch_time = time.time()
+            self.sup._after_launch(True)
+            return True
+
+        self.sup._launch_child = fake_launch
+
+    def _crash(self):
+        with mock.patch.object(supervisor, "_pid_is_alive",
+                               return_value=False):
+            self.sup._watchdog_check_once()
+        return self.slack.posts[-1]
+
+    def test_crash_reply_has_post_mortem(self):
+        post = self._crash()
+        text = post["text"]
+        self.assertIn("*Daemon down*", text)
+        self.assertIn("crash #1 this session (1 in the last 5 min)", text)
+        self.assertIn("OOM killer killed the daemon (python3) · "
+                      "_per kernel log_", text)
+        self.assertIn("lived `1m3", text)
+        self.assertIn("no samples", text)
+        self.assertIn("nuke (9) 2.9 GB", text)
+        self.assertIn("Kernel log:", text)
+        self.assertIn("plugin.BXL_X - ERROR", text)
+        self.assertIn("relaunched as `pid=1008275`", text)
+        self.assertFalse(post["broadcast"])
+        self.assertEqual(self.sup._last_incident[1], "OOM")
+
+    def test_crash_loop_broadcasts_once(self):
+        posts = [self._crash() for _ in range(4)]
+        self.assertEqual([p["broadcast"] for p in posts],
+                         [False, False, True, False])
+        self.assertTrue(posts[2]["mention"])
+        self.assertIn(":sos:", posts[2]["text"])
+        self.assertIn("crash #4 this session (4 in the last 5 min)",
+                      posts[3]["text"])
+        self.assertEqual(self.sup._status(), "crash_loop")
+        self.assertIn("Daemon crash loop", self.sup._parent_text())
+        self.assertIn("Crash restarts:* 4", self.sup._parent_text())
+
+    def test_failed_relaunch_is_critical(self):
+        self.sup._launch_child = lambda: (self.sup._after_launch(False),
+                                          False)[1]
+        post = self._crash()
+        self.assertTrue(post["broadcast"])
+        self.assertIn("relaunch failed", post["text"])
+        self.assertEqual(self.sup._status(), "down")
+
+    def test_lag_alert_edited_until_recovered(self):
+        self.sup._open_lag_alert(
+            1, [("A", 10, 900, 890, 5), ("B", 20, 900, 880, 0)])
+        alert_ts = self.slack.posts[-1]["ts"]
+        self.assertIn("behind by `890`", self.slack.posts[-1]["text"])
+
+        self.sup._mark_lag_recovered([("A", 900, 900, 0)])
+        ts, text = self.slack.edits[-1]
+        self.assertEqual(ts, alert_ts)
+        self.assertIn(":white_check_mark: `A`: caught up", text)
+        self.assertIn("`B`: behind by `880`", text)
+
+        self.sup._mark_lag_recovered([("B", 900, 900, 0)])
+        self.assertIn("Plugin cursor lag recovered",
+                      self.slack.edits[-1][1])
+        self.assertEqual(self.sup._lag_alerts, {})
+
+    def test_relaunch_closes_open_lag_alerts(self):
+        self.sup._open_lag_alert(1, [("A", 10, 900, 890, 5)])
+        self.sup._launch_child()
+        self.assertIn("lag tracking reset by daemon relaunch",
+                      self.slack.edits[-1][1])
+
+    def test_lag_edit_waits_for_the_ts(self):
+        self.sup._open_lag_alert = supervisor.SupervisorDaemon.\
+            _open_lag_alert.__get__(self.sup)
+        pending = []
+        with mock.patch.object(
+                supervisor, "_notify_slack_async",
+                lambda msg, on_posted=None, **kw: pending.append(on_posted)):
+            self.sup._open_lag_alert(1, [("A", 10, 900, 890, 5)])
+        self.sup._mark_lag_recovered([("A", 900, 900, 0)])
+        self.assertEqual(self.slack.edits, [])
+        pending[0]({"ok": True, "ts": "77.0"})
+        self.assertEqual(self.slack.edits[-1][0], "77.0")
+        self.assertIn("recovered", self.slack.edits[-1][1])
+
+    def test_lag_check_skipped_right_after_launch(self):
+        self.sup._last_launch_time = time.time()
+        with open(self.sup._event_id_file, "wb") as handle:
+            pickle.dump({}, handle)
+        with mock.patch.object(self.sup, "_check_plugin_cursor_lag") as lag:
+            self.sup._check_daemon_progress(os.getpid(), "Boxel", "host")
+        lag.assert_not_called()
+
+    def test_parent_refresh_only_on_change(self):
+        self.sup._refresh_parent()
+        self.sup._refresh_parent()
+        self.assertEqual(len(self.slack.edits), 1)
+        self.assertEqual(self.slack.edits[0][0], "100.0")
+        self.sup._lagging_plugins_alerted.add("BXL_A")
+        self.sup._refresh_parent()
+        self.assertEqual(len(self.slack.edits), 2)
+        self.assertIn("plugins lagging", self.slack.edits[-1][1])
+        self.assertIn("`BXL_A`", self.slack.edits[-1][1])
+
+    def test_adopts_release_session(self):
+        session = mock.MagicMock(parent_ts="200.0", kind="release",
+                                 opened_at=123.0,
+                                 data={"title": "Release abc → def"})
+        module = mock.MagicMock()
+        module.current_session.return_value = session
+        self.sup._session_crashes = 5
+        with mock.patch.object(supervisor, "_slack_session_module",
+                               return_value=module):
+            self.sup._sync_session()
+        self.assertEqual(self.sup._session_ts, "200.0")
+        self.assertEqual(self.sup._session_crashes, 0)
+        self.assertIn("_Release abc → def_", self.sup._parent_text())
+
+    def test_reload_reply_counts_in_session(self):
+        self.sup._stop_child = lambda: True
+        self.sup._reload_child()
+        self.assertIn("*Daemon reloaded* (SIGHUP)",
+                      self.slack.posts[-1]["text"])
+        self.assertEqual(self.sup._session_reloads, 1)
+        self.assertIn("Reloads:* 1", self.sup._parent_text())
+
+    def test_aborted_reload_is_critical(self):
+        self.sup._stop_child = lambda: False
+        self.sup._reload_child()
+        post = self.slack.posts[-1]
+        self.assertIn("*Reload aborted*", post["text"])
+        self.assertTrue(post["broadcast"])
+        self.assertTrue(post["mention"])
+
+    def test_close_session_closes_the_thread(self):
+        session = mock.MagicMock(parent_ts="100.0")
+        module = mock.MagicMock()
+        module.current_session.return_value = session
+        with mock.patch.object(supervisor, "_slack_session_module",
+                               return_value=module):
+            self.sup._close_session()
+        kwargs = session.close.call_args.kwargs
+        self.assertIn("Supervisor stopped cleanly", kwargs["final_text"])
+        self.assertIn("Session ended", kwargs["parent_text"])
+
+
+class OwnerMentionTest(unittest.TestCase):
+
+    def test_owner_emails_from_conf(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        conf = os.path.join(tmp, "d.conf")
+        _write(conf, "[supervisor]\nowner_emails = a@x.com, b@y.com\n")
+        with mock.patch.object(supervisor, "DAEMON_CONF_FILE", conf):
+            self.assertEqual(supervisor._owner_emails(),
+                             ["a@x.com", "b@y.com"])
+        with mock.patch.object(supervisor, "DAEMON_CONF_FILE",
+                               os.path.join(tmp, "none.conf")):
+            self.assertEqual(supervisor._owner_emails(),
+                             list(supervisor.DEFAULT_OWNER_EMAILS))
+
+
+if __name__ == "__main__":
+    unittest.main()
