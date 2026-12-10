@@ -59,6 +59,8 @@ sys.path.append(r"/srv/shotgunEvents-master/src/bxl_triggers")
 # Boxel modules
 from bxl_triggers.common import slack_msj
 
+import daemon_actions
+
 from distutils.version import StrictVersion
 
 
@@ -2472,13 +2474,20 @@ def main():
     if action:
         daemon = LinuxDaemon()
 
-    if action:
+    # supervisor.py already reports every start/stop it runs in its
+    # Slack session thread: only a run by hand is announced here, in
+    # that same thread when one is open (flat otherwise).
+    if action and not daemon_actions.launched_by_supervisor():
+        message = daemon_actions.manual_action_message(
+            action, _resolve_site_name(), daemon_actions.invoking_user())
         try:
-            slack_msj.send_slack_message(
-                "{} Server: Executing shotgunEventDaemon action: {}".format(
-                    _resolve_site_name(), action))
-        except Exception as e:
-            pass  # Ignore Slack errors
+            from bxl_triggers.common import slack_session
+            slack_session.post(message)
+        except Exception:
+            try:
+                slack_msj.send_slack_message(message)
+            except Exception:
+                pass  # Ignore Slack errors
 
 
         # Find the function to call on the daemon and call it

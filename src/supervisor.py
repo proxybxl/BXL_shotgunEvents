@@ -38,6 +38,7 @@ import sys
 import threading
 import time
 
+import daemon_actions
 import daemon_health
 import daemonizer
 
@@ -748,11 +749,15 @@ class SupervisorDaemon(daemonizer.Daemon):
                 except OSError:
                     pass
 
-        cmd = ["sudo", sys.executable, DAEMON_SCRIPT, self.child_mode]
+        # Marked as a supervisor launch: the daemon then skips its own
+        # "Executing action" Slack message (see daemon_actions.py).
+        cmd = daemon_actions.daemon_command(DAEMON_SCRIPT, self.child_mode)
+        env = daemon_actions.daemon_env()
 
         if self.child_mode == "start":
             subprocess.Popen(
-                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                env=env,
             ).wait(timeout=DAEMON_START_CONFIRM_TIMEOUT_SECONDS)
             self._daemon_proc = None
             started = self._confirm_daemon_started()
@@ -761,7 +766,7 @@ class SupervisorDaemon(daemonizer.Daemon):
         else:
             # foreground mode never detaches - it stays alive as our own
             # child for as long as the daemon runs.
-            self._daemon_proc = subprocess.Popen(cmd)
+            self._daemon_proc = subprocess.Popen(cmd, env=env)
             time.sleep(2)
             if self._daemon_proc.poll() is not None:
                 _log(
@@ -851,9 +856,10 @@ class SupervisorDaemon(daemonizer.Daemon):
         _log(f"Stopping daemon (pid {pid}) via its own 'stop' command.")
         try:
             stop_helper = subprocess.Popen(
-                ["sudo", sys.executable, DAEMON_SCRIPT, "stop"],
+                daemon_actions.daemon_command(DAEMON_SCRIPT, "stop"),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                env=daemon_actions.daemon_env(),
             )
         except OSError as exc:
             _log(f"Could not launch daemon 'stop' command: {exc}")
@@ -1633,10 +1639,11 @@ class SupervisorDaemon(daemonizer.Daemon):
 
         self._open_session()
         if started:
+            # PIDs live in the parent; this reply only marks the start
+            # in the thread's timeline.
             _notify_slack_async(
-                f":rocket: *Supervisor started* · {_clock(time.time())}\n"
-                f"     • *Supervisor PID:* `{os.getpid()}` · *Daemon PID:* "
-                f"`{self._tracked_daemon_pid}` (mode: `{self.child_mode}`)"
+                f":rocket: *Supervisor started* · {_clock(time.time())} "
+                f"(mode `{self.child_mode}`)"
             )
         else:
             _notify_slack_async(

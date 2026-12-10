@@ -383,6 +383,52 @@ class SupervisorSlackFlowTest(unittest.TestCase):
         self.assertIn("Session ended", kwargs["parent_text"])
 
 
+class DaemonActionsTest(unittest.TestCase):
+
+    def test_root_launches_without_sudo_and_marked(self):
+        import daemon_actions
+        with mock.patch.object(daemon_actions.os, "geteuid", create=True,
+                               return_value=0):
+            cmd = daemon_actions.daemon_command("/srv/d.py", "start")
+        self.assertEqual(cmd, [sys.executable, "/srv/d.py", "start"])
+        env = daemon_actions.daemon_env()
+        self.assertTrue(daemon_actions.launched_by_supervisor(env))
+        self.assertNotIn(daemon_actions.LAUNCHED_BY_ENV, os.environ)
+
+    def test_non_root_keeps_sudo(self):
+        import daemon_actions
+        with mock.patch.object(daemon_actions.os, "geteuid", create=True,
+                               return_value=1000):
+            cmd = daemon_actions.daemon_command("/srv/d.py", "stop")
+        self.assertEqual(cmd[0], "sudo")
+
+    def test_manual_run_is_announced_with_user(self):
+        import daemon_actions
+        self.assertFalse(daemon_actions.launched_by_supervisor({}))
+        self.assertEqual(
+            daemon_actions.invoking_user({"SUDO_USER": "fidel"}), "fidel")
+        text = daemon_actions.manual_action_message(
+            "stop", "Centergrid", "fidel")
+        self.assertIn("*Manual daemon action* `stop` on Centergrid", text)
+        self.assertIn("`fidel`", text)
+
+    def test_supervisor_launch_passes_the_marker(self):
+        sup = supervisor.SupervisorDaemon("foreground")
+        popen = mock.MagicMock()
+        popen.return_value.poll.return_value = None
+        popen.return_value.pid = 4321
+        with mock.patch.object(supervisor.subprocess, "Popen", popen), \
+                mock.patch.object(supervisor.time, "sleep"), \
+                mock.patch.object(supervisor,
+                                  "_purge_extra_supervisor_processes"), \
+                mock.patch.object(supervisor, "_purge_all_daemon_processes",
+                                  return_value=[]):
+            self.assertTrue(sup._launch_child())
+        env = popen.call_args.kwargs["env"]
+        self.assertEqual(env["BXL_LAUNCHED_BY"], "supervisor")
+        self.assertNotEqual(popen.call_args.args[0][0], "sudo")
+
+
 class OwnerMentionTest(unittest.TestCase):
 
     def test_owner_emails_from_conf(self):
