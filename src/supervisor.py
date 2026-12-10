@@ -59,6 +59,11 @@ DAEMON_PID_FILE = "/var/log/shotgunEventDaemon/shotgunEventDaemon.pid"
 DAEMON_LOG_FILE = "/var/log/shotgunEventDaemon/shotgunEventDaemon"
 DEFAULT_EVENT_ID_FILE = "/var/log/shotgunEventDaemon/shotgunEventDaemon.id"
 
+# Output of each `shotgunEventDaemon.py start` launcher (before the
+# daemon detaches), shown when a daemon fails to come up.
+DAEMON_LAUNCH_LOG = "/var/log/shotgunEventDaemon/daemon_launch.log"
+LAUNCH_LOG_MAX_BYTES = 1024 * 1024
+
 SUPERVISOR_PID_FILE = "/var/log/shotgunEventDaemon/shotgunEventSupervisor.pid"
 SUPERVISOR_LOG_FILE = "/var/log/shotgunEventDaemon/shotgunEventSupervisor.log"
 
@@ -142,7 +147,7 @@ STATUS_DISPLAY = {
     "degraded": (":large_yellow_circle:",
                  "Daemon running, plugins lagging"),
     "crash_loop": (":red_circle:", "Daemon crash loop"),
-    "down": (":red_circle:", "Daemon down, relaunch failed"),
+    "down": (":red_circle:", "Daemon not running, (re)launch failing"),
     "stopped": (":black_circle:", "Session ended"),
 }
 
@@ -695,6 +700,10 @@ class SupervisorDaemon(daemonizer.Daemon):
         self._session_reloads = 0
         self._last_incident = None  # (epoch, short text)
         self._last_launch_ok = True
+        self._last_launch_attempt_time = time.time()
+        self._launch_log_offset = None
+        self._session_failed_starts = 0
+        self._failed_start_alerted = False
         self._crash_loop_alerted = False
         self._stopped = False
         self._parent_text_sent = None
@@ -753,10 +762,22 @@ class SupervisorDaemon(daemonizer.Daemon):
         # "Executing action" Slack message (see daemon_actions.py).
         cmd = daemon_actions.daemon_command(DAEMON_SCRIPT, self.child_mode)
 
+        self._last_launch_attempt_time = time.time()
         if self.child_mode == "start":
-            subprocess.Popen(
-                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-            ).wait(timeout=DAEMON_START_CONFIRM_TIMEOUT_SECONDS)
+            # The launcher's own output (anything printed before the
+            # daemon detaches: import errors, usage, tracebacks while
+            # building the engine) goes to DAEMON_LAUNCH_LOG instead of
+            # /dev/null, so a daemon that never comes up says why.
+            launch_log = self._open_launch_log(cmd)
+            try:
+                subprocess.Popen(
+                    cmd, stdout=launch_log or subprocess.DEVNULL,
+                    stderr=subprocess.STDOUT if launch_log
+                    else subprocess.DEVNULL,
+                ).wait(timeout=DAEMON_START_CONFIRM_TIMEOUT_SECONDS)
+            finally:
+                if launch_log:
+                    launch_log.close()
             self._daemon_proc = None
             started = self._confirm_daemon_started()
             self._after_launch(started)
@@ -780,6 +801,57 @@ class SupervisorDaemon(daemonizer.Daemon):
             self._after_launch(True)
             return True
 
+    def _open_launch_log(self, cmd: list):
+        """Open DAEMON_LAUNCH_LOG for one launch, noting where it starts.
+
+        Truncated once it passes LAUNCH_LOG_MAX_BYTES. Returns None
+        (launch output discarded, as before) if it can't be opened.
+        """
+        try:
+            mode = "a"
+            if (os.path.exists(DAEMON_LAUNCH_LOG) and
+                    os.path.getsize(DAEMON_LAUNCH_LOG) > LAUNCH_LOG_MAX_BYTES):
+                mode = "w"
+            handle = open(DAEMON_LAUNCH_LOG, mode)
+            handle.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] "
+                         f"Launching: {' '.join(cmd)}\n")
+            handle.flush()
+            self._launch_log_offset = handle.tell()
+            return handle
+        except OSError as exc:
+            _log(f"Could not open {DAEMON_LAUNCH_LOG}: {exc}")
+            self._launch_log_offset = None
+            return None
+
+    def _launch_output(self, max_lines: int = 15) -> list:
+        """Lines the last `start` launcher printed (see _open_launch_log).
+
+        The daemon's own "Boxel adding ..." banner lines are dropped.
+        """
+        if self._launch_log_offset is None or \
+                not os.path.isfile(DAEMON_LAUNCH_LOG):
+            return []
+        try:
+            with open(DAEMON_LAUNCH_LOG, "rb") as handle:
+                handle.seek(self._launch_log_offset)
+                text = handle.read(65536).decode("utf-8", errors="replace")
+        except OSError:
+            return []
+        lines = [ln.rstrip() for ln in text.splitlines()
+                 if ln.strip() and not ln.startswith("Boxel adding")]
+        return [ln[:300] for ln in lines[-max_lines:]]
+
+    def _launch_output_block(self) -> str:
+        """Launch output as a reply section ("" when there is none)."""
+        if self.child_mode != "start":
+            return "\n     _Launch output: see the supervisor's terminal_"
+        lines = self._launch_output()
+        if not lines:
+            return ("\n     _The launcher printed nothing (see "
+                    f"`{DAEMON_LAUNCH_LOG}`)._")
+        return ("\n     *Launch output* (`" + DAEMON_LAUNCH_LOG + "`):\n"
+                + _code_block(lines))
+
     def _after_launch(self, started: bool) -> None:
         """Bookkeeping after every launch attempt.
 
@@ -788,6 +860,8 @@ class SupervisorDaemon(daemonizer.Daemon):
         waiting for a "recovered" that will never come.
         """
         self._last_launch_ok = started
+        if started:
+            self._failed_start_alerted = False
         self._close_lag_alerts("lag tracking reset by daemon relaunch")
 
     def _confirm_daemon_started(self) -> bool:
@@ -999,9 +1073,12 @@ class SupervisorDaemon(daemonizer.Daemon):
                     f"     • Previous PID `{old_pid}` stopped, but the new "
                     f"daemon did not confirm running within "
                     f"`{DAEMON_START_CONFIRM_TIMEOUT_SECONDS}s` (the "
-                    f"watchdog keeps retrying).",
+                    f"watchdog keeps retrying)."
+                    + self._launch_output_block(),
                     broadcast=True, mention_owner=True,
                 )
+                # Already alerted: the watchdog's retries stay quiet
+                self._failed_start_alerted = True
             self._refresh_parent()
 
     def _watchdog_loop(self) -> None:
@@ -1168,6 +1245,12 @@ class SupervisorDaemon(daemonizer.Daemon):
         ]
         self._crash_timestamps.append(now)
         in_window = len(self._crash_timestamps)
+
+        if not self._last_launch_ok:
+            # The last launch never confirmed: nothing crashed, the
+            # daemon isn't coming up at all.
+            self._retry_failed_start(in_window)
+            return
         if in_window == 1:
             self._crash_loop_alerted = False
         self._session_crashes += 1
@@ -1223,6 +1306,49 @@ class SupervisorDaemon(daemonizer.Daemon):
         )
         self._refresh_parent()
 
+    def _retry_failed_start(self, in_window: int) -> None:
+        """Relaunch after a launch that never confirmed, and report it.
+
+        Reported as a failed start (not a crash) with the launcher's
+        own output. Only the first failure of a streak is broadcast
+        with the owners mentioned; retries stay in the thread until a
+        launch succeeds.
+        """
+        failed_output = self._launch_output_block()
+        failed_at = self._last_launch_attempt_time
+        self._session_failed_starts += 1
+        attempt = self._session_failed_starts
+        backoff_idx = min(in_window - 1, len(CRASH_BACKOFF_SCHEDULE_SECONDS) - 1)
+        backoff_sec = CRASH_BACKOFF_SCHEDULE_SECONDS[backoff_idx]
+        _log(f"[Watchdog] Daemon failed to start (attempt #{attempt}); "
+             f"retrying after {backoff_sec}s.")
+        self._last_incident = (failed_at, "failed to start")
+
+        if backoff_sec > 0:
+            time.sleep(backoff_sec)
+            if self._stopping:
+                return
+        restarted = self._launch_child()
+        if restarted:
+            recovery = (f":white_check_mark: the retry came up as "
+                        f"`pid={self._tracked_daemon_pid}`")
+        else:
+            recovery = (":x: the retry did not confirm either (the "
+                        "watchdog keeps retrying)")
+        critical = not self._failed_start_alerted
+        self._failed_start_alerted = True
+        _notify_slack_async(
+            f":no_entry: *Daemon failed to start* · {_clock(failed_at)} — "
+            f"attempt #{attempt} this session\n"
+            f"     • Launched in `{self.child_mode}` mode, not running "
+            f"`{DAEMON_START_CONFIRM_TIMEOUT_SECONDS}s` later\n"
+            f"     • *Retry:* {recovery}"
+            + (f" (after `{backoff_sec}s` backoff)" if backoff_sec else "")
+            + failed_output,
+            broadcast=critical, mention_owner=critical,
+        )
+        self._refresh_parent()
+
     def _build_crash_report(self, dead_pid, detected_at: float) -> dict:
         """Collect the post-mortem of a daemon that just died.
 
@@ -1249,7 +1375,8 @@ class SupervisorDaemon(daemonizer.Daemon):
             pid_filter_only=(source == "dmesg"))
 
         log = daemon_health.summarize_log_tail(
-            daemon_health.read_log_tail(DAEMON_LOG_FILE))
+            daemon_health.read_log_tail(DAEMON_LOG_FILE),
+            since=self._last_launch_time - 2)
         report["log"] = log
         report["silence"] = (
             detected_at - log["last_time"] if log["last_time"] else None)
@@ -1347,7 +1474,8 @@ class SupervisorDaemon(daemonizer.Daemon):
         """
         age_min = age_sec / 60.0
         log = daemon_health.summarize_log_tail(
-            daemon_health.read_log_tail(DAEMON_LOG_FILE))
+            daemon_health.read_log_tail(DAEMON_LOG_FILE),
+            since=self._last_launch_time - 2)
         last_sample = self._sampler.last(hung_pid)
         _log(
             f"[Watchdog] Hung daemon main loop detected (pid={hung_pid}): "
@@ -1643,13 +1771,12 @@ class SupervisorDaemon(daemonizer.Daemon):
                 f"(mode `{self.child_mode}`)"
             )
         else:
+            # The watchdog's first "failed to start" reply (with the
+            # launch output) is the alert; this one only marks the start.
             _notify_slack_async(
-                f":warning: *Supervisor started, daemon did not confirm* · "
-                f"{_clock(time.time())}\n"
-                f"     • Not running within "
-                f"`{DAEMON_START_CONFIRM_TIMEOUT_SECONDS}s`; the watchdog "
-                f"keeps retrying.",
-                broadcast=True, mention_owner=True,
+                f":rocket: *Supervisor started* · {_clock(time.time())} "
+                f"(mode `{self.child_mode}`) — the daemon did not confirm, "
+                f"the watchdog retries it"
             )
 
         watchdog_thread = threading.Thread(
@@ -1659,11 +1786,17 @@ class SupervisorDaemon(daemonizer.Daemon):
         )
         watchdog_thread.start()
 
-        while not self._stopping:
-            if self._restart_requested:
-                self._restart_requested = False
-                self._reload_child()
-            time.sleep(1)
+        try:
+            while not self._stopping:
+                if self._restart_requested:
+                    self._restart_requested = False
+                    self._reload_child()
+                time.sleep(1)
+        except KeyboardInterrupt:
+            # foreground mode: Ctrl+C is a stop like any other, so the
+            # daemon is stopped and the Slack session closed cleanly.
+            _log("Interrupted (Ctrl+C): stopping.")
+            self._stopping = True
 
         with self._lifecycle_lock:
             self._ensure_child_stopped()
@@ -1725,6 +1858,7 @@ class SupervisorDaemon(daemonizer.Daemon):
             self._session_ts = session.parent_ts
             self._session_started_at = session.opened_at or time.time()
             self._session_crashes = 0
+            self._session_failed_starts = 0
             self._session_reloads = 0
             self._last_incident = None
             self._parent_text_sent = None
@@ -1765,6 +1899,8 @@ class SupervisorDaemon(daemonizer.Daemon):
         if self._last_incident:
             when, what = self._last_incident
             restarts += f" (last {_clock(when)}: {what})"
+        if self._session_failed_starts:
+            restarts += f" · *Failed starts:* {self._session_failed_starts}"
         restarts += f" · *Reloads:* {self._session_reloads}"
         lines.append(restarts)
         if self._lagging_plugins_alerted:
@@ -1799,7 +1935,10 @@ class SupervisorDaemon(daemonizer.Daemon):
             f":octagonal_sign: *Supervisor stopped cleanly* · "
             f"{_clock(time.time())}\n"
             f"     • *Session lasted:* `{duration}` · *Crash restarts:* "
-            f"{self._session_crashes} · *Reloads:* {self._session_reloads}")
+            f"{self._session_crashes}"
+            + (f" · *Failed starts:* {self._session_failed_starts}"
+               if self._session_failed_starts else "")
+            + f" · *Reloads:* {self._session_reloads}")
         session_mod = _slack_session_module()
         session = None
         if session_mod is not None and self._session_ts is not None:

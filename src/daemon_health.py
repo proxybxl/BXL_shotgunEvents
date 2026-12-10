@@ -578,26 +578,44 @@ def parse_log_time(line: str) -> Optional[float]:
     return time.mktime(parsed.timetuple())
 
 
-def summarize_log_tail(text: str, max_lines: int = 6) -> Dict[str, Any]:
+def summarize_log_tail(
+    text: str, max_lines: int = 6, since: Optional[float] = None
+) -> Dict[str, Any]:
     """Pick the useful part of the daemon log's tail.
 
     Args:
         text: The last chunk of the daemon log.
         max_lines: Max lines returned.
+        since: Only report lines written at or after this epoch
+            (e.g. the dead daemon's launch), so errors of an older
+            process don't show up as this one's. Untimestamped
+            lines (tracebacks) follow the line they belong to.
 
     Returns:
         dict: ``problem_lines`` (WARNING/ERROR/CRITICAL/traceback
         lines, newest last), ``last_lines`` (plain tail),
-        ``last_time`` (epoch of the newest timestamped line).
+        ``last_time`` (epoch of the newest timestamped line, in the
+        whole chunk).
     """
-    lines = [ln.rstrip() for ln in text.splitlines() if ln.strip()]
-    problems = [ln for ln in lines
-                if any(m in ln for m in _LOG_PROBLEM_MARKERS)]
+    all_lines = [ln.rstrip() for ln in text.splitlines() if ln.strip()]
     last_time = None
-    for line in reversed(lines):
+    for line in reversed(all_lines):
         last_time = parse_log_time(line)
         if last_time is not None:
             break
+
+    lines = all_lines
+    if since is not None:
+        lines = []
+        keep = False
+        for line in all_lines:
+            stamp = parse_log_time(line)
+            if stamp is not None:
+                keep = stamp >= since
+            if keep:
+                lines.append(line)
+    problems = [ln for ln in lines
+                if any(m in ln for m in _LOG_PROBLEM_MARKERS)]
     return {
         "problem_lines": [ln[:300] for ln in problems[-max_lines:]],
         "last_lines": [ln[:300] for ln in lines[-max_lines:]],

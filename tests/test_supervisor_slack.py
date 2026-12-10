@@ -151,6 +151,14 @@ class DaemonHealthTest(FakeProcMixin, unittest.TestCase):
             "2026-12-10 10:27:46", "%Y-%m-%d %H:%M:%S"))
         self.assertEqual(summary["last_time"], expected)
 
+    def test_log_tail_since_drops_older_lines(self):
+        since = time.mktime(time.strptime(
+            "2026-12-10 10:27:30", "%Y-%m-%d %H:%M:%S"))
+        summary = daemon_health.summarize_log_tail(DAEMON_LOG, since=since)
+        self.assertEqual(summary["problem_lines"], [])
+        self.assertEqual(len(summary["last_lines"]), 1)
+        self.assertIsNotNone(summary["last_time"])
+
     def test_event_id_state(self):
         path = os.path.join(self.tmp, "daemon.id")
         with open(path, "wb") as handle:
@@ -225,7 +233,25 @@ class SupervisorSlackFlowTest(unittest.TestCase):
         for patch in patches:
             patch.start()
             self.addCleanup(patch.stop)
-        _write(supervisor.DAEMON_LOG_FILE, DAEMON_LOG)
+        # An old process' error (before this daemon's launch, must be
+        # left out) and this daemon's own lines (relative to now)
+        def stamp(ago):
+            return time.strftime("%Y-%m-%d %H:%M:%S,000",
+                                 time.localtime(time.time() - ago))
+        _write(supervisor.DAEMON_LOG_FILE,
+               f"{stamp(3600)} - engine - ERROR - OLD mariadb error\n"
+               "Traceback (most recent call last):\n"
+               f"{stamp(90)} - engine - INFO - Loading plugin at /srv/a.py\n"
+               f"{stamp(60)} - plugin.BXL_X - ERROR - Something failed\n"
+               "Traceback (most recent call last):\n"
+               f"{stamp(30)} - engine - INFO - Aggregated 13 samples\n")
+        supervisor_patches = [
+            mock.patch.object(supervisor, "DAEMON_LAUNCH_LOG",
+                              os.path.join(self.tmp, "launch.log")),
+        ]
+        for patch in supervisor_patches:
+            patch.start()
+            self.addCleanup(patch.stop)
 
         self.sup = supervisor.SupervisorDaemon("start")
         self.sup._event_id_file = os.path.join(self.tmp, "daemon.id")
@@ -264,6 +290,62 @@ class SupervisorSlackFlowTest(unittest.TestCase):
         self.assertIn("relaunched as `pid=1008275`", text)
         self.assertFalse(post["broadcast"])
         self.assertEqual(self.sup._last_incident[1], "OOM")
+
+    def test_crash_reply_skips_errors_from_older_processes(self):
+        text = self._crash()["text"]
+        self.assertNotIn("OLD mariadb error", text)
+        self.assertEqual(text.count("Traceback"), 1)
+
+    def test_failed_start_is_reported_with_launch_output(self):
+        launch_log = supervisor.DAEMON_LAUNCH_LOG
+        handle = self.sup._open_launch_log(["sudo", "env", "x", "start"])
+        handle.write("Boxel adding third party modules\n"
+                     "usage: shotgunEventDaemon.py start|stop\n")
+        handle.close()
+        self.assertIn("Launching: sudo env x start", open(launch_log).read())
+
+        self.sup._tracked_daemon_pid = None
+        self.sup._after_launch(False)
+        self.sup._launch_child = lambda: (self.sup._after_launch(False),
+                                          False)[1]
+        first = self._crash()
+        self.assertIn(":no_entry: *Daemon failed to start*", first["text"])
+        self.assertIn("attempt #1 this session", first["text"])
+        self.assertIn("usage: shotgunEventDaemon.py", first["text"])
+        self.assertNotIn("Boxel adding", first["text"])
+        self.assertNotIn("Daemon down", first["text"])
+        self.assertTrue(first["broadcast"] and first["mention"])
+        self.assertEqual(self.sup._session_crashes, 0)
+
+        second = self._crash()
+        self.assertIn("attempt #2", second["text"])
+        self.assertFalse(second["broadcast"])
+        self.assertIn("Failed starts:* 2", self.sup._parent_text())
+        self.assertIn("(re)launch failing", self.sup._parent_text())
+
+    def test_successful_retry_rearms_the_alert(self):
+        self.sup._tracked_daemon_pid = None
+        self.sup._after_launch(False)
+        self._crash()
+        self.assertTrue(self.sup._failed_start_alerted)
+        self.sup._after_launch(True)
+        self.assertFalse(self.sup._failed_start_alerted)
+
+    def test_ctrl_c_stops_child_and_closes_session(self):
+        self.sup._launch_child = lambda: True
+        calls = []
+        with mock.patch.object(supervisor, "signal"), \
+                mock.patch.object(supervisor.threading, "Thread"), \
+                mock.patch.object(self.sup, "_open_session"), \
+                mock.patch.object(self.sup, "_ensure_child_stopped",
+                                  lambda: calls.append("stop")), \
+                mock.patch.object(self.sup, "_close_session",
+                                  lambda: calls.append("close")), \
+                mock.patch.object(supervisor.time, "sleep",
+                                  side_effect=KeyboardInterrupt):
+            self.sup._run()
+        self.assertEqual(calls, ["stop", "close"])
+        self.assertTrue(self.sup._stopping)
 
     def test_crash_loop_broadcasts_once(self):
         posts = [self._crash() for _ in range(4)]
@@ -496,6 +578,30 @@ class DaemonMainDispatchTest(unittest.TestCase):
         self.assertEqual(code, 0)
         daemon.stop.assert_called_once_with()
         announce.assert_called_once_with("stop")
+
+    def test_backlog_alerts_grouped_with_site_free_text(self):
+        mod = self.daemon_mod
+        plugins = []
+        for name, pending, active in (("A", 4859, False), ("B", 4823, False),
+                                      ("C", 10, True), ("D", 3000, False)):
+            plugin = mock.MagicMock(_backlogAlertActive=active)
+            plugin.getName.return_value = name
+            plugin.getPendingCount.return_value = pending
+            plugins.append(plugin)
+        engine = mock.MagicMock(_pluginCollections=[plugins])
+        engine.config.getPluginBacklogAlertThreshold.return_value = 4000
+        engine.config.getPluginBacklogClearThreshold.return_value = 2800
+        with mock.patch.object(mod, "_post_slack_async") as post:
+            mod.Engine._checkPluginBacklogs(engine)
+        texts = [c.args[0] for c in post.call_args_list]
+        self.assertEqual(len(texts), 2)
+        self.assertIn("*Plugin backlog critical*", texts[0])
+        self.assertIn("`A`: `4859` queued", texts[0])
+        self.assertIn("`B`: `4823` queued", texts[0])
+        self.assertNotIn("`D`", texts[0])
+        self.assertIn("*Plugin backlog recovered*", texts[1])
+        self.assertIn("`C`: `10` queued", texts[1])
+        self.assertNotIn("Boxel", "".join(texts))
 
     def test_no_action_prints_usage(self):
         code, daemon, announce = self._main(["shotgunEventDaemon.py"], {})

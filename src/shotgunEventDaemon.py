@@ -563,21 +563,22 @@ class Engine(object):
             # other) thread depending on what that thread is doing when
             # shutdown runs. The watchdog started above is what actually
             # guarantees the process finishes either way.
-            threading.Thread(
-                target=slack_msj.send_slack_message,
-                args=("Boxel site: Daemon stopped by user.",),
-                name="SlackNotifier",
-                daemon=True,
-            ).start()
+            # Under supervisor.py its own stop reply already covers it.
+            if not daemon_actions.launched_by_supervisor():
+                _post_slack_async(
+                    f":octagonal_sign: *Daemon stopped by user* (Ctrl+C) on "
+                    f"{_resolve_site_name()} · {time.strftime('%H:%M:%S')}")
         except Exception as err:
             msg = "Crash!!!!! Unexpected error (%s) in main loop.\n\n%s"
             self.log.critical(msg, type(err), traceback.format_exc())
 
-            threading.Thread(
-                target=slack_msj.send_slack_message,
-                args=(msg % (type(err), traceback.format_exc()),),
-                daemon=True,
-            ).start()
+            tb_lines = traceback.format_exc().strip().splitlines()[-12:]
+            body = "\n".join(tb_lines).replace("```", "'''")
+            _post_slack_async(
+                f":boom: *Daemon main loop crashed* on {_resolve_site_name()}"
+                f" · {time.strftime('%H:%M:%S')} — `{type(err).__name__}`\n"
+                f"```{body}```",
+                broadcast=True)
 
     def _loadEventIdData(self):
         """
@@ -1098,36 +1099,34 @@ class Engine(object):
         alertThreshold = self.config.getPluginBacklogAlertThreshold()
         clearThreshold = self.config.getPluginBacklogClearThreshold()
 
+        critical = []
+        recovered = []
         for collection in self._pluginCollections:
             for plugin in collection:
                 pending = plugin.getPendingCount()
 
                 if not plugin._backlogAlertActive and pending >= alertThreshold:
                     plugin._backlogAlertActive = True
-                    message = (
-                        "Boxel: plugin backlog critical\n"
-                        "plugin={0}\n"
-                        "pending_events={1}\n"
-                        "alert_threshold={2}"
-                    ).format(plugin.getName(), pending, alertThreshold)
-                    threading.Thread(
-                        target=slack_msj.send_slack_message,
-                        args=(message,),
-                        daemon=True,
-                    ).start()
+                    critical.append((plugin.getName(), pending))
                 elif plugin._backlogAlertActive and pending <= clearThreshold:
                     plugin._backlogAlertActive = False
-                    message = (
-                        "Boxel: plugin backlog recovered\n"
-                        "plugin={0}\n"
-                        "pending_events={1}\n"
-                        "clear_threshold={2}"
-                    ).format(plugin.getName(), pending, clearThreshold)
-                    threading.Thread(
-                        target=slack_msj.send_slack_message,
-                        args=(message,),
-                        daemon=True,
-                    ).start()
+                    recovered.append((plugin.getName(), pending))
+
+        # One message per pass (plugins sharing an event type cross the
+        # thresholds together), in the supervisor's session thread.
+        clock = time.strftime("%H:%M:%S")
+        if critical:
+            _post_slack_async(
+                f":inbox_tray: *Plugin backlog critical* · {clock} "
+                f"(alert at `{alertThreshold}` queued events)\n"
+                + "\n".join(f"     • `{name}`: `{pending}` queued"
+                            for name, pending in critical))
+        if recovered:
+            _post_slack_async(
+                f":white_check_mark: *Plugin backlog recovered* · {clock} "
+                f"(clear at `{clearThreshold}`)\n"
+                + "\n".join(f"     • `{name}`: `{pending}` queued"
+                            for name, pending in recovered))
 
     def _checkConnectionAttempts(self, conn_attempts, msg):
         conn_attempts += 1
@@ -2459,6 +2458,30 @@ def _resolve_site_name():
             _site_name_cache = site_name
             break
     return _site_name_cache
+
+
+def _post_slack_async(message, broadcast=False):
+    """Post to #log-pipe-triggers on a daemon thread, never raising.
+
+    Goes in the supervisor's open session thread when there is one
+    (bxl_triggers.common.slack_session), flat to the channel
+    otherwise; falls back to the old webhook if the bot can't post.
+    """
+    def _worker():
+        try:
+            from bxl_triggers.common import slack_session
+            response = slack_session.post(message, broadcast=broadcast)
+            if response and response.get("ok"):
+                return
+        except Exception:
+            pass
+        try:
+            slack_msj.send_slack_message(message)
+        except Exception:
+            pass  # Ignore Slack errors
+
+    threading.Thread(target=_worker, name="SlackNotifier",
+                     daemon=True).start()
 
 
 def _announce_manual_action(action):
