@@ -752,12 +752,10 @@ class SupervisorDaemon(daemonizer.Daemon):
         # Marked as a supervisor launch: the daemon then skips its own
         # "Executing action" Slack message (see daemon_actions.py).
         cmd = daemon_actions.daemon_command(DAEMON_SCRIPT, self.child_mode)
-        env = daemon_actions.daemon_env()
 
         if self.child_mode == "start":
             subprocess.Popen(
-                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                env=env,
+                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
             ).wait(timeout=DAEMON_START_CONFIRM_TIMEOUT_SECONDS)
             self._daemon_proc = None
             started = self._confirm_daemon_started()
@@ -766,7 +764,7 @@ class SupervisorDaemon(daemonizer.Daemon):
         else:
             # foreground mode never detaches - it stays alive as our own
             # child for as long as the daemon runs.
-            self._daemon_proc = subprocess.Popen(cmd, env=env)
+            self._daemon_proc = subprocess.Popen(cmd)
             time.sleep(2)
             if self._daemon_proc.poll() is not None:
                 _log(
@@ -859,7 +857,6 @@ class SupervisorDaemon(daemonizer.Daemon):
                 daemon_actions.daemon_command(DAEMON_SCRIPT, "stop"),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                env=daemon_actions.daemon_env(),
             )
         except OSError as exc:
             _log(f"Could not launch daemon 'stop' command: {exc}")

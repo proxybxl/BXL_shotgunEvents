@@ -2461,6 +2461,23 @@ def _resolve_site_name():
     return _site_name_cache
 
 
+def _announce_manual_action(action):
+    """Post a by-hand CLI action to Slack (session thread if open).
+
+    Never raises: Slack must not block the action itself.
+    """
+    message = daemon_actions.manual_action_message(
+        action, _resolve_site_name(), daemon_actions.invoking_user())
+    try:
+        from bxl_triggers.common import slack_session
+        slack_session.post(message)
+    except Exception:
+        try:
+            slack_msj.send_slack_message(message)
+        except Exception:
+            pass  # Ignore Slack errors
+
+
 def main():
     """ """
     action = None
@@ -2478,18 +2495,9 @@ def main():
     # Slack session thread: only a run by hand is announced here, in
     # that same thread when one is open (flat otherwise).
     if action and not daemon_actions.launched_by_supervisor():
-        message = daemon_actions.manual_action_message(
-            action, _resolve_site_name(), daemon_actions.invoking_user())
-        try:
-            from bxl_triggers.common import slack_session
-            slack_session.post(message)
-        except Exception:
-            try:
-                slack_msj.send_slack_message(message)
-            except Exception:
-                pass  # Ignore Slack errors
+        _announce_manual_action(action)
 
-
+    if action:
         # Find the function to call on the daemon and call it
         func = getattr(daemon, action, None)
         if action[:1] != "_" and func is not None:

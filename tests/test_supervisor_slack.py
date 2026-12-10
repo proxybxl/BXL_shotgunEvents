@@ -385,22 +385,18 @@ class SupervisorSlackFlowTest(unittest.TestCase):
 
 class DaemonActionsTest(unittest.TestCase):
 
-    def test_root_launches_without_sudo_and_marked(self):
+    def test_launch_keeps_sudo_clean_env_plus_marker(self):
         import daemon_actions
-        with mock.patch.object(daemon_actions.os, "geteuid", create=True,
-                               return_value=0):
-            cmd = daemon_actions.daemon_command("/srv/d.py", "start")
-        self.assertEqual(cmd, [sys.executable, "/srv/d.py", "start"])
-        env = daemon_actions.daemon_env()
-        self.assertTrue(daemon_actions.launched_by_supervisor(env))
-        self.assertNotIn(daemon_actions.LAUNCHED_BY_ENV, os.environ)
+        cmd = daemon_actions.daemon_command("/srv/d.py", "start")
+        self.assertEqual(cmd, ["sudo", "env", "BXL_LAUNCHED_BY=supervisor",
+                               sys.executable, "/srv/d.py", "start"])
+        self.assertTrue(daemon_actions.launched_by_supervisor(
+            {"BXL_LAUNCHED_BY": "supervisor"}))
 
-    def test_non_root_keeps_sudo(self):
+    def test_stop_helper_still_excluded_from_daemon_pids(self):
         import daemon_actions
-        with mock.patch.object(daemon_actions.os, "geteuid", create=True,
-                               return_value=1000):
-            cmd = daemon_actions.daemon_command("/srv/d.py", "stop")
-        self.assertEqual(cmd[0], "sudo")
+        cmd = " ".join(daemon_actions.daemon_command("/srv/d.py", "stop"))
+        self.assertTrue(cmd.startswith("sudo ") and cmd.endswith(" stop"))
 
     def test_manual_run_is_announced_with_user(self):
         import daemon_actions
@@ -424,9 +420,87 @@ class DaemonActionsTest(unittest.TestCase):
                 mock.patch.object(supervisor, "_purge_all_daemon_processes",
                                   return_value=[]):
             self.assertTrue(sup._launch_child())
-        env = popen.call_args.kwargs["env"]
-        self.assertEqual(env["BXL_LAUNCHED_BY"], "supervisor")
-        self.assertNotEqual(popen.call_args.args[0][0], "sudo")
+        cmd = popen.call_args.args[0]
+        self.assertEqual(cmd[:3], ["sudo", "env",
+                                   "BXL_LAUNCHED_BY=supervisor"])
+        self.assertNotIn("env", popen.call_args.kwargs)
+
+
+class DaemonMainDispatchTest(unittest.TestCase):
+    """shotgunEventDaemon.main() must run the action in every case.
+
+    Regression: 50f586d nested the action dispatch under the "not
+    launched by supervisor" check, so supervisor launches printed the
+    usage and exited 2 without ever starting the daemon.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import types
+        win32serviceutil = types.ModuleType("win32serviceutil")
+        win32serviceutil.ServiceFramework = type(
+            "ServiceFramework", (object,), {})
+        fakes = {
+            "win32serviceutil": win32serviceutil,
+            "win32service": mock.MagicMock(),
+            "win32event": mock.MagicMock(),
+            "servicemanager": mock.MagicMock(),
+            "shotgun_api3": mock.MagicMock(),
+            "shotgun_api3.lib": mock.MagicMock(),
+            "shotgun_api3.lib.sgtimezone": mock.MagicMock(),
+            "pytz": mock.MagicMock(),
+            "setuptools": mock.MagicMock(),
+            "distutils": mock.MagicMock(),
+            "distutils.version": mock.MagicMock(),
+            "bxl_triggers": mock.MagicMock(),
+            "bxl_triggers.common": mock.MagicMock(),
+            "bxl_triggers.common.slack_msj": mock.MagicMock(),
+            "bxl_triggers.common.slack_session": mock.MagicMock(),
+        }
+        cls._patch = mock.patch.dict(sys.modules, fakes)
+        cls._patch.start()
+        sys.modules.pop("shotgunEventDaemon", None)
+        import shotgunEventDaemon
+        cls.daemon_mod = shotgunEventDaemon
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._patch.stop()
+        sys.modules.pop("shotgunEventDaemon", None)
+
+    def _main(self, argv, environ):
+        mod = self.daemon_mod
+        fake_daemon = mock.MagicMock()
+        with mock.patch.object(mod, "LinuxDaemon",
+                               return_value=fake_daemon), \
+                mock.patch.object(mod.sys, "argv", argv), \
+                mock.patch.object(mod.sys, "platform", "linux"), \
+                mock.patch.object(mod, "_announce_manual_action",
+                                  create=True) as ann, \
+                mock.patch.dict(os.environ, environ, clear=True):
+            code = mod.main()
+        return code, fake_daemon, ann
+
+    def test_supervisor_launch_runs_action_silently(self):
+        for action in ("start", "foreground", "stop"):
+            code, daemon, announce = self._main(
+                ["shotgunEventDaemon.py", action],
+                {"BXL_LAUNCHED_BY": "supervisor"})
+            self.assertEqual(code, 0, action)
+            getattr(daemon, action).assert_called_once_with()
+            announce.assert_not_called()
+
+    def test_manual_launch_runs_action_and_announces(self):
+        code, daemon, announce = self._main(
+            ["shotgunEventDaemon.py", "stop"], {"SUDO_USER": "fidel"})
+        self.assertEqual(code, 0)
+        daemon.stop.assert_called_once_with()
+        announce.assert_called_once_with("stop")
+
+    def test_no_action_prints_usage(self):
+        code, daemon, announce = self._main(["shotgunEventDaemon.py"], {})
+        self.assertEqual(code, 2)
+        announce.assert_not_called()
 
 
 class OwnerMentionTest(unittest.TestCase):

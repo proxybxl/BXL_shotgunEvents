@@ -10,9 +10,14 @@
 #               each one in its Slack session thread - so the daemon's
 #               own "Executing action" message is only wanted when a
 #               person runs the CLI by hand. The supervisor marks its
-#               launches with BXL_LAUNCHED_BY=supervisor in the child
-#               environment; ``sudo`` would reset that environment, so
-#               the supervisor (already root) launches without it.
+#               launches with BXL_LAUNCHED_BY=supervisor, set through
+#               ``sudo env`` so the daemon still gets sudo's clean
+#               environment. Launched without sudo (inheriting the
+#               supervisor's full root environment) the daemon died
+#               on Centergrid before writing a single log line; an
+#               inherited PYTHONPATH/PYTHONHOME or similar is the
+#               likely cause (Config is also a ConfigParser seeded
+#               with os.environ). Keep the sudo-reset environment.
 #
 # :Author: Fidel Moreno Miranda <fidel.moreno@boxelstudio.com>
 #
@@ -29,11 +34,13 @@ LAUNCHED_BY_SUPERVISOR = "supervisor"
 
 
 def daemon_command(daemon_script: str, action: str) -> List[str]:
-    """Return the command that runs a daemon CLI action.
+    """Return the supervisor's command for a daemon CLI action.
 
-    Without ``sudo`` when already root, so the environment marker
-    (see ``daemon_env``) reaches the daemon; with ``sudo`` otherwise,
-    as before.
+    ``sudo`` as always (clean environment, see the module notes),
+    with ``env`` adding only the supervisor marker. ``ps`` still
+    shows the launcher as ``sudo ...`` and the daemon itself as
+    ``python shotgunEventDaemon.py <action>`` (``env`` execs it), so
+    the supervisor's process matching is unchanged.
 
     Args:
         daemon_script: Path to shotgunEventDaemon.py.
@@ -42,21 +49,9 @@ def daemon_command(daemon_script: str, action: str) -> List[str]:
     Returns:
         list: The command line.
     """
-    cmd = [sys.executable, daemon_script, action]
-    if hasattr(os, "geteuid") and os.geteuid() != 0:
-        cmd.insert(0, "sudo")
-    return cmd
-
-
-def daemon_env() -> Dict[str, str]:
-    """Return the supervisor's environment, marked as its launch.
-
-    Returns:
-        dict: ``os.environ`` plus ``BXL_LAUNCHED_BY=supervisor``.
-    """
-    env = dict(os.environ)
-    env[LAUNCHED_BY_ENV] = LAUNCHED_BY_SUPERVISOR
-    return env
+    return ["sudo", "env",
+            f"{LAUNCHED_BY_ENV}={LAUNCHED_BY_SUPERVISOR}",
+            sys.executable, daemon_script, action]
 
 
 def launched_by_supervisor(environ: Optional[Dict[str, str]] = None) -> bool:
