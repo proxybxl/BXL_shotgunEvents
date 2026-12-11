@@ -600,7 +600,12 @@ class SupervisorSlackFlowTest(unittest.TestCase):
             self.sup._close_session()
         kwargs = session.close.call_args.kwargs
         self.assertIn("Supervisor stopped cleanly", kwargs["final_text"])
+        site_name, hostname, _ = supervisor._resolve_site_and_host()
+        self.assertIn(f"*{site_name}* `{hostname}`", kwargs["final_text"])
         self.assertIn("Session ended", kwargs["parent_text"])
+        # Shown at the bottom of the channel too: the parent may be
+        # hours (and many messages) up.
+        self.assertTrue(kwargs["broadcast"])
 
 
 class DaemonActionsTest(unittest.TestCase):
@@ -818,6 +823,14 @@ class PluginReportTest(_DaemonModuleMixin, unittest.TestCase):
         self.assertIn("*Not on this host:* `idle`", text)
         self.assertIn(":x: `broken` — `import failed: "
                       "ModuleNotFoundError", text)
+
+    def test_long_not_on_this_host_list_is_only_counted(self):
+        idle = [{"name": f"p{i}", "ok": True, "error": None,
+                 "callbacks": 0, "reloaded": False} for i in range(18)]
+        text = self.daemon_mod._plugin_load_message(idle, initial=True)
+        self.assertIn("18 not registered on this host", text)
+        self.assertNotIn("Not on this host:", text)
+        self.assertNotIn("`p0`", text)
 
     def test_reload_pass_reports_only_changes(self):
         self.collection.load()

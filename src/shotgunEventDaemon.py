@@ -2588,6 +2588,8 @@ def _post_slack_async(message, broadcast=False):
 
 # Names listed per group in the plugin load report before "+N more".
 _MAX_PLUGIN_NAMES = 10
+# "Not on this host" names are listed only up to this many.
+_MAX_IDLE_NAMES = 5
 
 
 def _short_exception():
@@ -2639,7 +2641,9 @@ def _plugin_load_message(results, initial):
         if failed:
             head += f" · *{len(failed)} failed*"
         lines = [head]
-        if idle:
+        if idle and len(idle) <= _MAX_IDLE_NAMES:
+            # A long list (Centergrid skips most plugins) is just noise:
+            # the count in the header is enough.
             lines.append(f"     • *Not on this host:* {_plugin_names(idle)}")
     else:
         lines = [f"{icon} *Plugins reloaded* · {clock} (file changed on "

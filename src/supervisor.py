@@ -1960,11 +1960,12 @@ class SupervisorDaemon(daemonizer.Daemon):
     def _close_session(self) -> None:
         """Last reply and final parent text (blocking, best effort)."""
         self._stopped = True
+        site_name, hostname, _ = _resolve_site_and_host()
         duration = daemon_health.fmt_duration(
             time.time() - self._session_started_at)
         final = (
             f":octagonal_sign: *Supervisor stopped cleanly* · "
-            f"{_clock(time.time())}\n"
+            f"*{site_name}* `{hostname}` · {_clock(time.time())}\n"
             f"     • *Session lasted:* `{duration}` · *Crash restarts:* "
             f"{self._session_crashes}"
             + (f" · *Failed starts:* {self._session_failed_starts}"
@@ -1981,7 +1982,11 @@ class SupervisorDaemon(daemonizer.Daemon):
             _post_slack(final)
             return
         try:
-            session.close(final_text=final, parent_text=self._parent_text())
+            # Broadcast: after hours of other messages the session
+            # parent is far up the channel, the stop must show at the
+            # bottom (with its link back to the thread).
+            session.close(final_text=final, parent_text=self._parent_text(),
+                          broadcast=True)
         except Exception as exc:
             _log(f"Could not close the Slack session: {exc}")
 
