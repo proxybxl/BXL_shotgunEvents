@@ -37,6 +37,33 @@ KERNEL_OOM_DAEMON = """\
 2026-12-10T10:29:20+0000 centauri kernel: usb 1-1: unrelated line
 """
 
+# Boxel 2026-12-10 14:16: the kernel names the faulting thread
+# (1026628), not the daemon pid (1026601).
+KERNEL_SEGFAULT_THREAD = (
+    "2026-12-10T14:16:51-08:00 centauri.boxel.lan kernel: "
+    "python3[1026628]: segfault at 1 ip 00007fc9bf35ab64 sp "
+    "00007fc94b7fcf00 error 4 in libssl.so.3[a0b64,7fc9bf2dd000+a9000] "
+    "likely on CPU 11 (core 12, socket 0)\n")
+
+FAULT_DUMP_BODY = """\
+Fatal Python error: Segmentation fault
+
+Thread 0x00007fc94bfff640 (most recent call first):
+  File "/usr/lib/python3.10/ssl.py", line 1130 in read
+  File "/usr/lib/python3.10/http/client.py", line 465 in read
+  File "/srv/x/shotgun.py", line 3800 in _http_request
+
+Thread 0x00007fc95c7fe640 (most recent call first):
+  File "/usr/lib/python3.10/threading.py", line 320 in wait
+
+Current thread 0x00007fc94b7fd640 (most recent call first):
+  File "/usr/lib/python3.10/ssl.py", line 1130 in read
+  File "/srv/slack_sdk/web/base_client.py", line 330 in _perform
+  File "/srv/bxl_triggers/common/slack_msj.py", line 90 in send
+
+Extension modules: _ssl (total: 1)
+"""
+
 DAEMON_LOG = """\
 2026-12-10 10:26:39,421 - engine - INFO - Aggregated 13 plugin run sample(s)
 2026-12-10 10:27:00,100 - plugin.BXL_X - ERROR - Something failed
@@ -91,6 +118,7 @@ class DaemonHealthTest(FakeProcMixin, unittest.TestCase):
         self.assertEqual(proc["threads"], 42)
         self.assertEqual(proc["fds"], 3)
         self.assertEqual(proc["children"], [200])
+        self.assertEqual(proc["tids"], [100])
         self.assertEqual(proc["children_rss_kb"], 500000)
         self.assertIsNone(daemon_health.read_process_stats(999, root))
 
@@ -142,6 +170,64 @@ class DaemonHealthTest(FakeProcMixin, unittest.TestCase):
             KERNEL_OOM_DAEMON, 4242, [], pid_filter_only=True)
         self.assertEqual(filtered["lines"], [])
         self.assertIsNone(filtered["verdict"])
+
+    def test_kernel_segfault_of_a_daemon_thread(self):
+        seg = daemon_health.analyze_kernel_log(
+            KERNEL_SEGFAULT_THREAD, 1026601, [],
+            thread_id_list=[1026601, 1026628])
+        self.assertEqual(seg["verdict"], "segfault")
+        self.assertIn("python3[1026628] in `libssl.so.3`", seg["detail"])
+        self.assertIn("daemon thread (pid 1026601)", seg["detail"])
+        # dmesg keeps the line when it names a known thread.
+        dmesg = daemon_health.analyze_kernel_log(
+            KERNEL_SEGFAULT_THREAD, 1026601, [], pid_filter_only=True,
+            thread_id_list=[1026628])
+        self.assertEqual(dmesg["verdict"], "segfault")
+
+    def test_kernel_segfault_of_an_unseen_thread_uses_the_window(self):
+        at = daemon_health.parse_kernel_time(KERNEL_SEGFAULT_THREAD)
+        self.assertIsNotNone(at)
+        likely = daemon_health.analyze_kernel_log(
+            KERNEL_SEGFAULT_THREAD, 1026601, [], window=(at - 5, at + 4))
+        self.assertEqual(likely["verdict"], "segfault_likely")
+        self.assertIn("likely the daemon", likely["detail"])
+        before = daemon_health.analyze_kernel_log(
+            KERNEL_SEGFAULT_THREAD, 1026601, [], window=(at + 10, at + 20))
+        self.assertIsNone(before["verdict"])
+        other = daemon_health.analyze_kernel_log(
+            KERNEL_SEGFAULT_THREAD.replace("python3[", "node["),
+            1026601, [], window=(at - 5, at + 4))
+        self.assertIsNone(other["verdict"])
+        self.assertEqual(
+            daemon_health.parse_kernel_time(
+                "2026-12-10T10:29:20+0000 centauri kernel: x"),
+            daemon_health.parse_kernel_time(
+                "2026-12-10T10:29:20+00:00 centauri kernel: x"))
+
+    def test_fault_dump_header_and_summary(self):
+        import faulthandler
+        path = os.path.join(self.tmp, "faults.log")
+        handle = daemon_health.enable_fault_dump(path, pid=4321)
+        self.assertIsNotNone(handle)
+        faulthandler.disable()
+        handle.close()
+        # An older, clean run and then the dump of the run that died.
+        with open(path, "a") as out:
+            out.write(FAULT_DUMP_BODY)
+            out.write("=== daemon pid=5555 started 2026-12-10 ===\n")
+        dump = daemon_health.read_fault_dump(path, 4321)
+        self.assertEqual(dump["fatal"],
+                         "Fatal Python error: Segmentation fault")
+        self.assertEqual(dump["threads"], 3)
+        self.assertIn("ssl.py", dump["current"][0])
+        self.assertIn("slack_msj.py", dump["current"][-1])
+        self.assertEqual(len(dump["network"]), 1)
+        self.assertIn("ssl.py", dump["network"][0])
+        self.assertIn("<-  File \"/srv/x/shotgun.py\"", dump["network"][0])
+        self.assertIsNone(daemon_health.read_fault_dump(path, 5555))
+        self.assertIsNone(daemon_health.read_fault_dump(path, 999))
+        self.assertIsNone(daemon_health.read_fault_dump(
+            os.path.join(self.tmp, "missing"), 4321))
 
     def test_log_tail_summary(self):
         summary = daemon_health.summarize_log_tail(DAEMON_LOG)
@@ -229,6 +315,8 @@ class SupervisorSlackFlowTest(unittest.TestCase):
                                             KERNEL_OOM_DAEMON)),
             mock.patch.object(daemon_health, "top_memory_processes",
                               return_value=[(9, 3000000, "nuke")]),
+            mock.patch.object(daemon_health, "FAULT_LOG",
+                              os.path.join(self.tmp, "faults.log")),
         ]
         for patch in patches:
             patch.start()
@@ -290,6 +378,27 @@ class SupervisorSlackFlowTest(unittest.TestCase):
         self.assertIn("relaunched as `pid=1008275`", text)
         self.assertFalse(post["broadcast"])
         self.assertEqual(self.sup._last_incident[1], "OOM")
+
+    def test_crash_reply_segfault_of_a_thread_with_python_stack(self):
+        dead = self.sup._tracked_daemon_pid
+        self.sup._sampler.add({
+            "time": time.time() - 5, "pid": dead,
+            "process": {"rss_kb": 100000, "children": [],
+                        "tids": [dead, 1026628]},
+            "system": {}, "head_event_id": None})
+        _write(daemon_health.FAULT_LOG,
+               f"=== daemon pid={dead} started x ===\n" + FAULT_DUMP_BODY)
+        with mock.patch.object(daemon_health, "read_kernel_log",
+                               return_value=("journalctl",
+                                             KERNEL_SEGFAULT_THREAD)):
+            text = self._crash()["text"]
+        self.assertIn("Segfault in python3[1026628] in `libssl.so.3` "
+                      "killed a daemon thread", text)
+        self.assertIn("*Python stack at the crash* (Fatal Python error: "
+                      "Segmentation fault, 3 threads", text)
+        self.assertIn("slack_msj.py", text)
+        self.assertIn("inside ssl/socket/http code", text)
+        self.assertEqual(self.sup._last_incident[1], "segfault")
 
     def test_crash_reply_skips_errors_from_older_processes(self):
         text = self._crash()["text"]

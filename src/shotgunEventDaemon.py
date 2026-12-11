@@ -60,6 +60,7 @@ sys.path.append(r"/srv/shotgunEvents-master/src/bxl_triggers")
 from bxl_triggers.common import slack_msj
 
 import daemon_actions
+import daemon_health
 
 from distutils.version import StrictVersion
 
@@ -2415,6 +2416,10 @@ class LinuxDaemon(daemonizer.Daemon):
         """
         Start the engine's main loop
         """
+        # Runs after daemonizing (stderr is /dev/null by then): a
+        # segfault dumps every thread's Python stack to FAULT_LOG for
+        # supervisor.py's crash report.
+        self._fault_dump = daemon_health.enable_fault_dump()
         self._engine.start()
 
     def _cleanup(self):

@@ -426,6 +426,18 @@ def _format_crash_message(
 
     if kernel.get("lines"):
         lines.append("     *Kernel log:*\n" + _code_block(kernel["lines"]))
+    fault = report.get("fault")
+    if fault:
+        lines.append(
+            f"     *Python stack at the crash* ({fault['fatal']}, "
+            f"{fault['threads']} threads, full dump in "
+            f"`{daemon_health.FAULT_LOG}`) — faulting thread, newest "
+            f"call first:\n" + _code_block(fault["current"]
+                                           or ["(no frames)"]))
+        if fault.get("network"):
+            lines.append("     *Other threads inside ssl/socket/http "
+                         "code at that moment:*\n"
+                         + _code_block(fault["network"]))
     log = report.get("log") or {}
     if log.get("problem_lines"):
         lines.append("     *Last warnings/errors in the daemon log:*\n"
@@ -1366,13 +1378,23 @@ class SupervisorDaemon(daemonizer.Daemon):
         report["summary"] = (
             self._sampler.summary(dead_pid) if dead_pid else None)
         children = (last["process"].get("children") if last else []) or []
+        # Threads come and go: keep every one seen while alive.
+        tids = set()
+        for sample in (self._sampler.samples_for(dead_pid)
+                       if dead_pid else []):
+            tids.update(sample["process"].get("tids") or [])
+        window_start = last["time"] if last else self._last_launch_time
 
         source, kernel_text = daemon_health.read_kernel_log(
             since=self._last_launch_time - 5)
         report["kernel_source"] = source
         report["kernel"] = daemon_health.analyze_kernel_log(
             kernel_text, dead_pid, children,
-            pid_filter_only=(source == "dmesg"))
+            pid_filter_only=(source == "dmesg"),
+            thread_id_list=sorted(tids),
+            window=(window_start, detected_at))
+        report["fault"] = daemon_health.read_fault_dump(
+            daemon_health.FAULT_LOG, dead_pid)
 
         log = daemon_health.summarize_log_tail(
             daemon_health.read_log_tail(DAEMON_LOG_FILE),
@@ -1398,6 +1420,7 @@ class SupervisorDaemon(daemonizer.Daemon):
             "oom_child": "OOM (worker)",
             "oom_other": "OOM elsewhere",
             "segfault": "segfault",
+            "segfault_likely": "segfault",
         }.get(verdict, "abrupt exit" if "Abrupt" in cause else "stopped")
 
     def _check_daemon_progress(

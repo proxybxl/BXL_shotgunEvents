@@ -8,8 +8,9 @@
 #               files, worker subprocesses, host memory/swap/load)
 #               and, when it dies, combines the last minutes of
 #               samples with the kernel log (OOM killer, segfaults),
-#               the error lines of the daemon log and the plugin
-#               queues saved in eventIdFile.
+#               the error lines of the daemon log, the plugin queues
+#               saved in eventIdFile and the Python stacks the daemon
+#               dumps on a fatal signal (faulthandler).
 #
 #               Linux only (/proc, journalctl); on other systems every
 #               reader returns empty data instead of failing.
@@ -25,7 +26,7 @@ import pickle
 import re
 import subprocess
 import time
-from typing import Any, Deque, Dict, List, Optional, Tuple
+from typing import IO, Any, Deque, Dict, List, Optional, Tuple
 
 PROC_ROOT = "/proc"
 
@@ -38,9 +39,22 @@ MAX_KERNEL_LINES = 6
 MAX_KERNEL_LINE_CHARS = 240
 LOG_TAIL_BYTES = 65536
 
+# Python stacks of every thread on a fatal signal (segfault, abort),
+# written by the daemon and read by the supervisor's post-mortem.
+FAULT_LOG = "/var/log/shotgunEventDaemon/daemon_faults.log"
+FAULT_LOG_MAX_BYTES = 1024 * 1024
+MAX_FAULT_FRAMES = 8
+_FAULT_HEADER = "=== daemon pid="
+_FAULT_THREAD_RE = re.compile(r"^(Current thread|Thread) 0x[0-9a-fA-F]+")
+_FAULT_NETWORK_RE = re.compile(r"ssl|socket|http|urllib|shotgun_api3")
+_FAULT_STDLIB_RE = re.compile(r"/lib/python3\.\d+/(?!site-packages)")
+
 _KILLED_RE = re.compile(r"Killed process (\d+) \(([^)]*)\)")
 _OOM_TASK_RE = re.compile(r"oom-kill:.*?task=([^,]+),pid=(\d+)")
 _SEGFAULT_RE = re.compile(r"([\w.\-]+)\[(\d+)\]: segfault")
+_SEGFAULT_LIB_RE = re.compile(r" in ([\w.\-+]+)\[")
+_KERNEL_TS_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[+-]\d{2}:?\d{2})?)")
 _KERNEL_KEYWORDS = (
     "out of memory", "oom-kill", "oom_reaper", "invoked oom-killer",
     "killed process", "segfault", "general protection")
@@ -126,6 +140,26 @@ def _read_text(path: str) -> Optional[str]:
         return None
 
 
+def thread_ids(pid: int, proc_root: str = PROC_ROOT) -> List[int]:
+    """Return the thread ids (TIDs) of ``pid``.
+
+    The kernel names the faulting thread, not the process, in a
+    segfault line, so the supervisor keeps these to match it.
+
+    Args:
+        pid: Process id.
+        proc_root: /proc mount point (tests use a fake one).
+
+    Returns:
+        list: Thread ids (empty when unknown).
+    """
+    try:
+        names = os.listdir(os.path.join(proc_root, str(pid), "task"))
+    except OSError:
+        return []
+    return sorted(int(name) for name in names if name.isdigit())
+
+
 def child_pids(pid: int, proc_root: str = PROC_ROOT) -> List[int]:
     """Return the direct child PIDs of ``pid``.
 
@@ -138,11 +172,8 @@ def child_pids(pid: int, proc_root: str = PROC_ROOT) -> List[int]:
     """
     children = []
     task_dir = os.path.join(proc_root, str(pid), "task")
-    try:
-        tids = os.listdir(task_dir)
-    except OSError:
-        return children
-    for tid in tids:
+    tids = thread_ids(pid, proc_root)
+    for tid in map(str, tids):
         text = _read_text(os.path.join(task_dir, tid, "children"))
         if text:
             children.extend(int(p) for p in text.split() if p.isdigit())
@@ -159,9 +190,9 @@ def read_process_stats(
         proc_root: /proc mount point (tests use a fake one).
 
     Returns:
-        dict or None: ``rss_kb``, ``hwm_kb``, ``threads``, ``fds``,
-        ``children`` (pids) and ``children_rss_kb``; None when the
-        process can't be read.
+        dict or None: ``rss_kb``, ``hwm_kb``, ``threads``, ``tids``,
+        ``fds``, ``children`` (pids) and ``children_rss_kb``; None
+        when the process can't be read.
     """
     status = _read_text(os.path.join(proc_root, str(pid), "status"))
     if status is None:
@@ -181,6 +212,7 @@ def read_process_stats(
         "rss_kb": parse_status_kb(status, "VmRSS"),
         "hwm_kb": parse_status_kb(status, "VmHWM"),
         "threads": parse_status_kb(status, "Threads"),
+        "tids": thread_ids(pid, proc_root),
         "fds": fds,
         "children": children,
         "children_rss_kb": children_rss,
@@ -488,28 +520,70 @@ def read_kernel_log(since: float) -> Tuple[str, str]:
     return "unavailable", ""
 
 
+def parse_kernel_time(line: str) -> Optional[float]:
+    """Return the epoch time of a ``journalctl -o short-iso`` line.
+
+    Args:
+        line: One kernel log line.
+
+    Returns:
+        float or None: Epoch seconds, None without an ISO timestamp.
+    """
+    match = _KERNEL_TS_RE.match(line.strip())
+    if not match:
+        return None
+    stamp = match.group(1)
+    # Python < 3.11 needs the colon in the UTC offset.
+    stamp = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", stamp)
+    try:
+        return datetime.datetime.fromisoformat(stamp).timestamp()
+    except ValueError:
+        return None
+
+
+def _segfault_detail(name: str, kpid: int, line: str,
+                     suffix: str) -> str:
+    """Build the human text of a segfault verdict."""
+    lib = _SEGFAULT_LIB_RE.search(line)
+    where = f" in `{lib.group(1)}`" if lib else ""
+    return f"Segfault in {name}[{kpid}]{where} {suffix}"
+
+
 def analyze_kernel_log(
     text: str, pid: Optional[int], child_pid_list: Optional[List[int]]
-    = None, pid_filter_only: bool = False
+    = None, pid_filter_only: bool = False,
+    thread_id_list: Optional[List[int]] = None,
+    window: Optional[Tuple[float, float]] = None,
 ) -> Dict[str, Any]:
     """Find why the kernel may have killed the daemon.
+
+    A segfault line names the faulting thread, so it matches the
+    daemon by pid or by any thread id seen in the samples. A thread
+    born after the last sample can't be matched that way: a
+    ``python`` segfault inside ``window`` (last sample to detection)
+    is then reported as ``segfault_likely``.
 
     Args:
         text: Kernel log text.
         pid: The dead daemon pid.
         child_pid_list: Its worker subprocess pids (last sample).
-        pid_filter_only: Only keep lines naming ``pid`` or a child
-            (for dmesg, whose output isn't time-filtered).
+        pid_filter_only: Only keep lines naming ``pid``, a thread or
+            a child (for dmesg, whose output isn't time-filtered).
+        thread_id_list: Thread ids of the daemon seen while alive.
+        window: ``(start, end)`` epoch seconds in which the daemon
+            died, for the unmatched-thread fallback.
 
     Returns:
         dict: ``verdict`` (``oom_daemon``, ``oom_child``,
-        ``segfault``, ``oom_other`` or None), ``detail`` (short
-        human text) and ``lines`` (the relevant kernel lines).
+        ``segfault``, ``segfault_likely``, ``oom_other`` or None),
+        ``detail`` (short human text) and ``lines`` (the relevant
+        kernel lines).
     """
     children = set(child_pid_list or [])
-    watched = {str(p) for p in children}
+    threads = set(thread_id_list or [])
     if pid is not None:
-        watched.add(str(pid))
+        threads.add(pid)
+    watched = {str(p) for p in children | threads}
 
     relevant = []
     for line in text.splitlines():
@@ -545,13 +619,126 @@ def analyze_kernel_log(
                 detail = (f"OOM killer was active (killed {name}, "
                           f"pid {kpid})")
         seg = _SEGFAULT_RE.search(line)
-        if seg and int(seg.group(2)) == pid and verdict != "oom_daemon":
+        if not seg or verdict in ("oom_daemon", "segfault"):
+            continue
+        name, kpid = seg.group(1), int(seg.group(2))
+        if kpid in threads:
             verdict = "segfault"
-            detail = f"Segfault in {seg.group(1)} (pid {pid})"
+            owner = ("the daemon" if kpid == pid
+                     else f"a daemon thread (pid {pid})")
+            detail = _segfault_detail(name, kpid, line, f"killed {owner}")
+        elif verdict is None and window and name.startswith("python"):
+            at = parse_kernel_time(line)
+            if at is not None and window[0] - 1 <= at <= window[1]:
+                verdict = "segfault_likely"
+                detail = _segfault_detail(
+                    name, kpid, line,
+                    "right before the daemon died (thread not seen "
+                    "in the samples, likely the daemon)")
     return {
         "verdict": verdict,
         "detail": detail,
         "lines": relevant[-MAX_KERNEL_LINES:],
+    }
+
+
+# --------------------------------------------------------------------
+# Python fault dump (faulthandler)
+# --------------------------------------------------------------------
+def enable_fault_dump(path: str = FAULT_LOG,
+                      pid: Optional[int] = None) -> Optional[IO[str]]:
+    """Make a fatal signal dump every thread's Python stack to ``path``.
+
+    Called by the daemon once it runs in the background (its stderr
+    is /dev/null by then). Each start appends a ``=== daemon pid=``
+    header so the supervisor reads only the dump of the pid that died.
+
+    Args:
+        path: Dump file, truncated when over FAULT_LOG_MAX_BYTES.
+        pid: Header pid, defaults to this process.
+
+    Returns:
+        file or None: The open handle (keep it open for the process
+        lifetime), None when the file can't be opened.
+    """
+    import faulthandler
+    pid = os.getpid() if pid is None else pid
+    try:
+        mode = "a"
+        if os.path.exists(path) and \
+                os.path.getsize(path) > FAULT_LOG_MAX_BYTES:
+            mode = "w"
+        handle = open(path, mode)
+        handle.write(f"{_FAULT_HEADER}{pid} started "
+                     f"{time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
+        handle.flush()
+        faulthandler.enable(file=handle, all_threads=True)
+        return handle
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def read_fault_dump(path: str, pid: Optional[int],
+                    max_frames: int = MAX_FAULT_FRAMES
+                    ) -> Optional[Dict[str, Any]]:
+    """Summarize the faulthandler dump of ``pid``, if it left one.
+
+    Args:
+        path: Dump file written by enable_fault_dump().
+        pid: The dead daemon pid.
+        max_frames: Frames kept for the faulting thread.
+
+    Returns:
+        dict or None: ``fatal`` (e.g. ``Fatal Python error:
+        Segmentation fault``), ``current`` (the faulting thread's
+        frames, newest first), ``threads`` (thread count) and
+        ``network`` (top frame of every other thread that was inside
+        ssl/socket/http code); None when ``pid`` dumped nothing.
+    """
+    if pid is None:
+        return None
+    try:
+        with open(path, "r", errors="replace") as handle:
+            text = handle.read()
+    except OSError:
+        return None
+    marker = f"{_FAULT_HEADER}{pid} "
+    start = text.rfind(marker)
+    if start < 0:
+        return None
+    section = text[start:].split("\n", 1)[-1]
+    end = section.find(_FAULT_HEADER)
+    if end >= 0:
+        section = section[:end]
+    fatal = next((line.strip() for line in section.splitlines()
+                  if line.startswith("Fatal Python error")), None)
+    if not fatal:
+        return None
+
+    blocks: List[Tuple[bool, List[str]]] = []
+    for line in section.splitlines():
+        header = _FAULT_THREAD_RE.match(line)
+        if header:
+            blocks.append((header.group(1) == "Current thread", []))
+        elif blocks and line.strip().startswith("File "):
+            blocks[-1][1].append(line.strip())
+    current: List[str] = []
+    network: List[str] = []
+    for is_current, frames in blocks:
+        if is_current:
+            current = frames[:max_frames]
+        elif any(_FAULT_NETWORK_RE.search(f) for f in frames[:3]):
+            # Top frame plus the first one outside the stdlib: who
+            # was making the call.
+            caller = next((f for f in frames[1:]
+                           if not _FAULT_STDLIB_RE.search(f)), None)
+            network.append(frames[0] + (f"  <-  {caller}" if caller
+                                        else ""))
+    return {
+        "fatal": fatal,
+        "current": current,
+        "threads": len(blocks),
+        "network": network[:MAX_FAULT_FRAMES],
     }
 
 
