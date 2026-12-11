@@ -438,6 +438,12 @@ def _format_crash_message(
             lines.append("     *Other threads inside ssl/socket/http "
                          "code at that moment:*\n"
                          + _code_block(fault["network"]))
+    stderr_lines = report.get("stderr") or []
+    if stderr_lines and not fault:
+        # A fault dump already has the stacks; stderr would repeat it.
+        lines.append(f"     *Daemon stderr* (last lines, "
+                     f"`{daemon_health.STDERR_LOG}`):\n"
+                     + _code_block(stderr_lines))
     log = report.get("log") or {}
     if log.get("problem_lines"):
         lines.append("     *Last warnings/errors in the daemon log:*\n"
@@ -1395,6 +1401,8 @@ class SupervisorDaemon(daemonizer.Daemon):
             window=(window_start, detected_at))
         report["fault"] = daemon_health.read_fault_dump(
             daemon_health.FAULT_LOG, dead_pid)
+        report["stderr"] = daemon_health.read_stderr_tail(
+            daemon_health.STDERR_LOG, dead_pid)
 
         log = daemon_health.summarize_log_tail(
             daemon_health.read_log_tail(DAEMON_LOG_FILE),

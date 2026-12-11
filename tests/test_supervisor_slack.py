@@ -229,6 +229,24 @@ class DaemonHealthTest(FakeProcMixin, unittest.TestCase):
         self.assertIsNone(daemon_health.read_fault_dump(
             os.path.join(self.tmp, "missing"), 4321))
 
+    def test_stderr_tail_of_one_run(self):
+        path = os.path.join(self.tmp, "stderr.log")
+        _write(path,
+               daemon_health.pid_header(11) + "old run noise\n"
+               + daemon_health.pid_header(22)
+               + "Exception in thread Plugin-BXL_X:\n"
+               + "Traceback (most recent call last):\n\n"
+               + "RuntimeError: boom\n"
+               + daemon_health.pid_header(33))
+        self.assertEqual(daemon_health.read_stderr_tail(path, 22), [
+            "Exception in thread Plugin-BXL_X:",
+            "Traceback (most recent call last):",
+            "RuntimeError: boom"])
+        self.assertEqual(daemon_health.read_stderr_tail(path, 33), [])
+        self.assertEqual(daemon_health.read_stderr_tail(path, 99), [])
+        daemon_health.trim_log(path, 10)
+        self.assertEqual(os.path.getsize(path), 0)
+
     def test_log_tail_summary(self):
         summary = daemon_health.summarize_log_tail(DAEMON_LOG)
         self.assertEqual(len(summary["problem_lines"]), 2)
@@ -317,6 +335,8 @@ class SupervisorSlackFlowTest(unittest.TestCase):
                               return_value=[(9, 3000000, "nuke")]),
             mock.patch.object(daemon_health, "FAULT_LOG",
                               os.path.join(self.tmp, "faults.log")),
+            mock.patch.object(daemon_health, "STDERR_LOG",
+                              os.path.join(self.tmp, "stderr.log")),
         ]
         for patch in patches:
             patch.start()
@@ -399,6 +419,15 @@ class SupervisorSlackFlowTest(unittest.TestCase):
         self.assertIn("slack_msj.py", text)
         self.assertIn("inside ssl/socket/http code", text)
         self.assertEqual(self.sup._last_incident[1], "segfault")
+
+    def test_crash_reply_has_daemon_stderr(self):
+        dead = self.sup._tracked_daemon_pid
+        _write(daemon_health.STDERR_LOG,
+               daemon_health.pid_header(dead)
+               + "Exception in thread SlackNotifier:\nOSError: boom\n")
+        text = self._crash()["text"]
+        self.assertIn("*Daemon stderr* (last lines", text)
+        self.assertIn("OSError: boom", text)
 
     def test_crash_reply_skips_errors_from_older_processes(self):
         text = self._crash()["text"]
@@ -617,13 +646,8 @@ class DaemonActionsTest(unittest.TestCase):
         self.assertNotIn("env", popen.call_args.kwargs)
 
 
-class DaemonMainDispatchTest(unittest.TestCase):
-    """shotgunEventDaemon.main() must run the action in every case.
-
-    Regression: 50f586d nested the action dispatch under the "not
-    launched by supervisor" check, so supervisor launches printed the
-    usage and exited 2 without ever starting the daemon.
-    """
+class _DaemonModuleMixin(object):
+    """Imports shotgunEventDaemon with its SG/Windows/Slack deps faked."""
 
     @classmethod
     def setUpClass(cls):
@@ -658,6 +682,15 @@ class DaemonMainDispatchTest(unittest.TestCase):
     def tearDownClass(cls):
         cls._patch.stop()
         sys.modules.pop("shotgunEventDaemon", None)
+
+
+class DaemonMainDispatchTest(_DaemonModuleMixin, unittest.TestCase):
+    """shotgunEventDaemon.main() must run the action in every case.
+
+    Regression: 50f586d nested the action dispatch under the "not
+    launched by supervisor" check, so supervisor launches printed the
+    usage and exited 2 without ever starting the daemon.
+    """
 
     def _main(self, argv, environ):
         mod = self.daemon_mod
@@ -716,6 +749,166 @@ class DaemonMainDispatchTest(unittest.TestCase):
         code, daemon, announce = self._main(["shotgunEventDaemon.py"], {})
         self.assertEqual(code, 2)
         announce.assert_not_called()
+
+
+PLUGIN_SOURCES = {
+    "good.py": (
+        "def cb(sg, logger, event, args):\n"
+        "    pass\n"
+        "def registerCallbacks(reg):\n"
+        "    reg.registerCallback('s', 'k', cb, None, None)\n"),
+    "idle.py": (
+        "def registerCallbacks(reg):\n"
+        "    return  # should_register_on_this_host() said no\n"),
+    "broken.py": "import no_such_module_for_this_test\n",
+    "noreg.py": "VALUE = 1\n",
+    "bad.py": (
+        "def explode(sg, logger, event, args):\n"
+        "    raise KeyError('sg_missing_field')\n"
+        "def registerCallbacks(reg):\n"
+        "    reg.registerCallback('s', 'k', explode, None, None)\n"),
+}
+
+
+class PluginReportTest(_DaemonModuleMixin, unittest.TestCase):
+    """Plugin load/reload/deactivation reports to the Slack session."""
+
+    def setUp(self):
+        import logging
+        self.tmp = tempfile.mkdtemp(prefix="plugin_report_test_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        for name, source in PLUGIN_SOURCES.items():
+            _write(os.path.join(self.tmp, name), source)
+        self.engine = mock.MagicMock()
+        self.engine.config.getLogLevel.return_value = logging.INFO
+        self.engine.config.getLogMode.return_value = 0
+        self.engine.timing_logger = None
+        self.engine._use_session_uuid = False
+        self.engine.db_logger = None
+        self.engine.isSuppressedSudoEvent.return_value = False
+        self.posts = []
+        patch = mock.patch.object(
+            self.daemon_mod, "_post_slack_async",
+            lambda message, broadcast=False:
+            self.posts.append((message, broadcast)))
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.collection = self.daemon_mod.PluginCollection(
+            self.engine, self.tmp)
+        self.addCleanup(self.collection.shutdown)
+
+    def _by_name(self, results):
+        return {r["name"]: r for r in results}
+
+    def test_startup_report_counts_and_failures(self):
+        results = self._by_name(self.collection.load())
+        self.assertTrue(results["good"]["ok"])
+        self.assertEqual(results["good"]["callbacks"], 1)
+        self.assertEqual(results["idle"]["callbacks"], 0)
+        self.assertIn("import failed: ModuleNotFoundError",
+                      results["broken"]["error"])
+        self.assertEqual(results["noreg"]["error"],
+                         "no registerCallbacks function")
+
+        text = self.daemon_mod._plugin_load_message(
+            list(results.values()), initial=True)
+        self.assertIn(":warning: *Plugins loaded*", text)
+        self.assertIn("2 active (2 callbacks) · 1 not registered on "
+                      "this host · *2 failed*", text)
+        self.assertIn("*Not on this host:* `idle`", text)
+        self.assertIn(":x: `broken` — `import failed: "
+                      "ModuleNotFoundError", text)
+
+    def test_reload_pass_reports_only_changes(self):
+        self.collection.load()
+        self.assertEqual(self.collection.load(), [])
+        self.assertIsNone(self.daemon_mod._plugin_load_message(
+            [], initial=False))
+
+        good = os.path.join(self.tmp, "good.py")
+        later = os.path.getmtime(good) + 10
+        os.utime(good, (later, later))
+        os.remove(os.path.join(self.tmp, "idle.py"))
+        _write(os.path.join(self.tmp, "fresh.py"),
+               PLUGIN_SOURCES["good.py"])
+        text = self.daemon_mod._plugin_load_message(
+            self.collection.load(), initial=False)
+        self.assertIn(":jigsaw: *Plugins reloaded*", text)
+        self.assertIn("`fresh` (new)", text)
+        self.assertIn("`good`", text)
+        self.assertIn("*Removed:* `idle`", text)
+        self.assertNotIn("broken", text)
+
+    def test_engine_broadcasts_only_failures(self):
+        engine = self.daemon_mod.Engine.__new__(self.daemon_mod.Engine)
+        engine.log = mock.MagicMock()
+        ok = [{"name": "a", "ok": True, "error": None, "callbacks": 1,
+               "reloaded": False}]
+        engine._reportPluginLoad(ok, initial=True)
+        engine._reportPluginLoad(
+            ok + [{"name": "b", "ok": False, "error": "x",
+                   "callbacks": 0, "reloaded": False}], initial=True)
+        self.assertEqual([b for _m, b in self.posts], [False, True])
+
+    def test_failing_callback_deactivates_plugin_with_alert(self):
+        self.collection.load()
+        plugin = next(p for p in self.collection if p.getName() == "bad")
+        event = {"id": 777, "event_type": "Shotgun_Shot_Change",
+                 "attribute_name": "code"}
+        self.assertFalse(plugin._process(event))
+        self.assertFalse(plugin.isActive())
+        self.assertEqual(len(self.posts), 1)
+        text, broadcast = self.posts[0]
+        self.assertTrue(broadcast)
+        self.assertIn("*Plugin deactivated* `bad`", text)
+        self.assertIn("Callback `explode` raised on event `777`: "
+                      "`KeyError: 'sg_missing_field'`", text)
+        # Already inactive: no second alert.
+        plugin._process(event)
+        self.assertEqual(len(self.posts), 1)
+
+
+class DiagnoseReportTest(unittest.TestCase):
+    """diagnose_daemon.py posts its report in the session thread."""
+
+    def setUp(self):
+        self.slack_msj = mock.MagicMock()
+        self.slack_msj.send_slack_message_to_channel.return_value = {
+            "ok": True}
+        self.slack_session = mock.MagicMock()
+        common = mock.MagicMock(slack_msj=self.slack_msj,
+                                slack_session=self.slack_session)
+        patch = mock.patch.dict(sys.modules, {
+            "bxl_triggers": mock.MagicMock(common=common),
+            "bxl_triggers.common": common,
+            "bxl_triggers.common.slack_msj": self.slack_msj,
+            "bxl_triggers.common.slack_session": self.slack_session,
+        })
+        patch.start()
+        self.addCleanup(patch.stop)
+        import diagnose_daemon
+        self.diag = diagnose_daemon
+
+    def test_reply_in_open_session_with_the_file(self):
+        session = self.slack_session.current_session.return_value
+        session.channel_id = self.diag.LOG_PIPE_TRIGGERS_CHANNEL_ID
+        session.reply.return_value = {"ok": True}
+        _response, where = self.diag._post_report(
+            "header", "/tmp/r.txt", "text", broadcast=True)
+        self.assertEqual(where, "session thread")
+        session.reply.assert_called_once_with(
+            "header", broadcast=True, file_path="/tmp/r.txt")
+        self.slack_msj.send_slack_message_to_channel.assert_not_called()
+
+    def test_flat_with_raw_text_without_session(self):
+        self.slack_session.current_session.return_value = None
+        _response, where = self.diag._post_report(
+            "header", "/tmp/r.txt", "text")
+        self.assertEqual(where, "flat")
+        self.slack_msj.send_slack_message_to_channel.assert_called_once()
+        self.assertEqual(
+            self.slack_msj.send_slack_message_to_channel.call_args[1][
+                "raw_message"], "text")
 
 
 class OwnerMentionTest(unittest.TestCase):

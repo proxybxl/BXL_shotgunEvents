@@ -519,8 +519,10 @@ class Engine(object):
                 self.db_logger = None
 
         try:
+            load_results = []
             for collection in self._pluginCollections:
-                collection.load()
+                load_results.extend(collection.load() or [])
+            self._reportPluginLoad(load_results, initial=True)
 
             self._loadDisabledEventLogScriptIds()
             self._loadEventIdData()
@@ -874,8 +876,11 @@ class Engine(object):
                 time.sleep(self._fetch_interval)
 
             # Reload plugins
+            load_results = []
             for collection in self._pluginCollections:
-                collection.load()
+                load_results.extend(collection.load() or [])
+            if load_results:
+                self._reportPluginLoad(load_results, initial=False)
 
             # Make sure that newly loaded events have proper state.
             self._loadEventIdData()
@@ -1080,6 +1085,27 @@ class Engine(object):
                     break
             else:
                 self.log.warning("No state was found. Not saving to disk.")
+
+    def _reportPluginLoad(self, results, initial):
+        """Post a plugin load / reload summary to the Slack session.
+
+        Only failures are broadcast: a plugin that doesn't load stays
+        inactive (no events at all) until its file changes or the
+        daemon restarts, and until now only the log said so.
+
+        @param results: L{PluginCollection.load} results.
+        @param initial: True for the startup load (always reported),
+            False for a reload pass (reported only when it did something).
+        """
+        try:
+            message = _plugin_load_message(results, initial)
+        except Exception:
+            self.log.exception("Could not build the plugin load report.")
+            return
+        if message:
+            _post_slack_async(
+                message,
+                broadcast=any(not r["ok"] for r in results))
 
     def _checkPluginBacklogs(self):
         """
@@ -1324,6 +1350,9 @@ class PluginCollection(object):
         - Loop on all plugin files.
         - For any new plugins, load them, otherwise, refresh them.
 
+        Returns the load results of the plugins that were (re)loaded or
+        removed in this pass (see L{Plugin.load}), for the Slack report.
+
         Each plugin's actual load() (file read + running its own
         registerCallbacks(), which sets up its own SG connection) is
         independent of every other plugin's - none of them share
@@ -1334,6 +1363,7 @@ class PluginCollection(object):
         as long as the single slowest plugin.
         """
         newPlugins = {}
+        results = []
 
         for basename in os.listdir(self.path):
             if not basename.endswith(".py") or basename.startswith("."):
@@ -1357,7 +1387,7 @@ class PluginCollection(object):
                 for future in as_completed(futures):
                     basename = futures[future]
                     try:
-                        future.result()
+                        result = future.result()
                     except Exception:
                         # Plugin.load() already catches and logs its own
                         # errors (deactivating itself on failure). This
@@ -1369,6 +1399,18 @@ class PluginCollection(object):
                             basename,
                             traceback.format_exc(),
                         )
+                        result = {
+                            "name": os.path.splitext(basename)[0],
+                            "reloaded": basename in self._plugins,
+                            "ok": False,
+                            "error": "load crashed: " + _short_exception(),
+                            "callbacks": 0,
+                        }
+                    if result is not None:
+                        result["added"] = (
+                            bool(self._plugins)
+                            and basename not in self._plugins)
+                        results.append(result)
 
         # Any plugin that disappeared from disk is no longer referenced and
         # won't get new events, but its worker thread is still sitting there
@@ -1377,8 +1419,14 @@ class PluginCollection(object):
         for basename, plugin in self._plugins.items():
             if basename not in newPlugins:
                 plugin.shutdown()
+                results.append({
+                    "name": plugin.getName(), "removed": True,
+                    "ok": True, "error": None, "callbacks": 0,
+                    "reloaded": False, "added": False,
+                })
 
         self._plugins = newPlugins
+        return results
 
     def __iter__(self):
         for basename in sorted(self._plugins.keys()):
@@ -1802,17 +1850,26 @@ class Plugin(object):
         an event (see L{_workerLoop}/L{process}), so every mutation here is
         guarded by C{self._lock}, which C{_process} also holds while it reads
         C{_callbacks}/C{_active}.
+
+        @return: None when the file didn't change, else a dict for the
+            Slack load report: C{name}, C{reloaded} (bool), C{ok}
+            (bool), C{error} (short text or None) and C{callbacks}
+            (count; 0 with ok=True means it didn't register on this
+            host).
+        @rtype: I{dict} or None
         """
         # Check file mtime
         mtime = os.path.getmtime(self._path)
+        reloaded = self._mtime is not None
         if self._mtime is None:
             self._engine.log.info("Loading plugin at %s" % self._path)
         elif self._mtime < mtime:
             self._engine.log.info("Reloading plugin at %s" % self._path)
         else:
             # The mtime of file is equal or older. We don't need to do anything.
-            return
+            return None
 
+        error = None
         with self._lock:
             # Reset values
             self._mtime = mtime
@@ -1824,18 +1881,22 @@ class Plugin(object):
                 plugin = importlib_wrapper.load_source(self._pluginName, self._path)
             except:
                 self._active = False
+                error = "import failed: " + _short_exception()
                 self.logger.error(
                     "Could not load the plugin at %s.\n\n%s",
                     self._path,
                     traceback.format_exc(),
                 )
-                return
+                plugin = None
 
             regFunc = getattr(plugin, "registerCallbacks", None)
-            if callable(regFunc):
+            if plugin is None:
+                pass
+            elif callable(regFunc):
                 try:
                     regFunc(Registrar(self))
                 except:
+                    error = "registerCallbacks failed: " + _short_exception()
                     self._engine.log.critical(
                         "Error running register callback function from plugin at %s.\n\n%s",
                         self._path,
@@ -1843,10 +1904,19 @@ class Plugin(object):
                     )
                     self._active = False
             else:
+                error = "no registerCallbacks function"
                 self._engine.log.critical(
                     "Did not find a registerCallbacks function in plugin at %s.", self._path
                 )
                 self._active = False
+
+            return {
+                "name": self.getName(),
+                "reloaded": reloaded,
+                "ok": error is None,
+                "error": error,
+                "callbacks": len(self._callbacks),
+            }
 
     def registerCallback(
         self,
@@ -1967,6 +2037,14 @@ class Plugin(object):
                             # A callback in the plugin failed. Deactivate the whole
                             # plugin.
                             had_error = had_error or callback._had_error
+                            if self._active:
+                                _post_slack_async(
+                                    _plugin_deactivated_message(
+                                        self.getName(), str(callback),
+                                        event.get("id"),
+                                        getattr(callback, "_last_error",
+                                                None)),
+                                    broadcast=True)
                             self._active = False
                             break
                         had_error = had_error or callback._had_error
@@ -2128,6 +2206,8 @@ class Callback(object):
         self._stopOnError = stopOnError
         self._active = True
         self._had_error = False
+        # One-line summary of the last exception, for Slack
+        self._last_error = None
 
         # Find a name for this object
         if hasattr(callback, "__name__"):
@@ -2203,6 +2283,7 @@ class Callback(object):
             error = False
         except:
             error = True
+            self._last_error = _short_exception()
 
             # Get the local variables of the frame of our plugin
             tb = sys.exc_info()[2]
@@ -2399,7 +2480,17 @@ class LinuxDaemon(daemonizer.Daemon):
 
     def __init__(self):
         self._engine = Engine(_getConfigPath())
-        super().__init__("shotgunEvent", self._engine.config.getEnginePIDFile())
+        # Daemonized, stderr goes to STDERR_LOG instead of /dev/null:
+        # exceptions in threads and warnings never reach the logger.
+        stderr_log = daemon_health.STDERR_LOG
+        if not os.path.isdir(os.path.dirname(stderr_log)):
+            stderr_log = daemonizer.DEVNULL
+        else:
+            daemon_health.trim_log(stderr_log,
+                                   daemon_health.STDERR_LOG_MAX_BYTES)
+        super().__init__("shotgunEvent",
+                         self._engine.config.getEnginePIDFile(),
+                         stderr=stderr_log)
 
     def start(self, daemonize=True):
         if not daemonize:
@@ -2420,6 +2511,12 @@ class LinuxDaemon(daemonizer.Daemon):
         # segfault dumps every thread's Python stack to FAULT_LOG for
         # supervisor.py's crash report.
         self._fault_dump = daemon_health.enable_fault_dump()
+        # Opens this run's section in STDERR_LOG (see __init__).
+        try:
+            sys.stderr.write(daemon_health.pid_header())
+            sys.stderr.flush()
+        except (OSError, ValueError):
+            pass
         self._engine.start()
 
     def _cleanup(self):
@@ -2487,6 +2584,96 @@ def _post_slack_async(message, broadcast=False):
 
     threading.Thread(target=_worker, name="SlackNotifier",
                      daemon=True).start()
+
+
+# Names listed per group in the plugin load report before "+N more".
+_MAX_PLUGIN_NAMES = 10
+
+
+def _short_exception():
+    """One-line ``Type: message`` of the exception being handled."""
+    exc_type, exc, _tb = sys.exc_info()
+    if exc_type is None:
+        return "unknown error"
+    lines = "".join(
+        traceback.format_exception_only(exc_type, exc)).strip().splitlines()
+    return (lines[-1] if lines else exc_type.__name__).replace(
+        "`", "'")[:300]
+
+
+def _plugin_names(results, mark=None):
+    """``name`` list for the load report, cut at _MAX_PLUGIN_NAMES."""
+    names = []
+    for result in sorted(results, key=lambda r: r["name"]):
+        note = mark(result) if mark else ""
+        names.append(f"`{result['name']}`{note}")
+    shown = names[:_MAX_PLUGIN_NAMES]
+    if len(names) > _MAX_PLUGIN_NAMES:
+        shown.append(f"+{len(names) - _MAX_PLUGIN_NAMES} more")
+    return ", ".join(shown)
+
+
+def _plugin_load_message(results, initial):
+    """Slack text for a plugin load (startup) or reload pass.
+
+    @param results: L{PluginCollection.load} results.
+    @param initial: True for the startup load.
+    @return: The text, or None when a reload pass did nothing.
+    """
+    if not results and not initial:
+        return None
+    clock = time.strftime("%H:%M:%S")
+    failed = [r for r in results if not r["ok"]]
+    removed = [r for r in results if r.get("removed")]
+    loaded = [r for r in results if r["ok"] and not r.get("removed")]
+    icon = ":warning:" if failed else ":jigsaw:"
+
+    if initial:
+        active = [r for r in loaded if r["callbacks"]]
+        idle = [r for r in loaded if not r["callbacks"]]
+        callbacks = sum(r["callbacks"] for r in active)
+        head = (f"{icon} *Plugins loaded* · {clock} — {len(active)} "
+                f"active ({callbacks} callbacks)")
+        if idle:
+            head += f" · {len(idle)} not registered on this host"
+        if failed:
+            head += f" · *{len(failed)} failed*"
+        lines = [head]
+        if idle:
+            lines.append(f"     • *Not on this host:* {_plugin_names(idle)}")
+    else:
+        lines = [f"{icon} *Plugins reloaded* · {clock} (file changed on "
+                 f"disk)"]
+        if loaded:
+            lines.append("     • *Reloaded:* " + _plugin_names(
+                loaded,
+                lambda r: (" (new)" if r.get("added") else "")
+                + ("" if r["callbacks"] else " (not on this host)")))
+        if removed:
+            lines.append(f"     • *Removed:* {_plugin_names(removed)}")
+
+    for result in sorted(failed, key=lambda r: r["name"])[:_MAX_PLUGIN_NAMES]:
+        lines.append(f"     • :x: `{result['name']}` — "
+                     f"`{result['error'] or 'unknown error'}`")
+    if len(failed) > _MAX_PLUGIN_NAMES:
+        lines.append(f"     • ... and {len(failed) - _MAX_PLUGIN_NAMES} "
+                     f"more failed (see the daemon log)")
+    if failed:
+        lines.append("     _A plugin that fails to load gets no events "
+                     "until its file changes or the daemon restarts._")
+    return "\n".join(lines)
+
+
+def _plugin_deactivated_message(plugin_name, callback_name, event_id,
+                                error):
+    """Slack text for a plugin turned off by a failing callback."""
+    return (
+        f":no_entry_sign: *Plugin deactivated* `{plugin_name}` · "
+        f"{time.strftime('%H:%M:%S')}\n"
+        f"     • Callback `{callback_name}` raised on event "
+        f"`{event_id}`: `{error or 'see the plugin log'}`\n"
+        f"     • _stopOnError: the plugin skips every event until its "
+        f"file changes or the daemon restarts._")
 
 
 def _announce_manual_action(action):

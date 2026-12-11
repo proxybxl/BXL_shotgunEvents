@@ -9,8 +9,9 @@
 #               and, when it dies, combines the last minutes of
 #               samples with the kernel log (OOM killer, segfaults),
 #               the error lines of the daemon log, the plugin queues
-#               saved in eventIdFile and the Python stacks the daemon
-#               dumps on a fatal signal (faulthandler).
+#               saved in eventIdFile, the Python stacks the daemon
+#               dumps on a fatal signal (faulthandler) and the tail of
+#               its stderr.
 #
 #               Linux only (/proc, journalctl); on other systems every
 #               reader returns empty data instead of failing.
@@ -45,6 +46,11 @@ FAULT_LOG = "/var/log/shotgunEventDaemon/daemon_faults.log"
 FAULT_LOG_MAX_BYTES = 1024 * 1024
 MAX_FAULT_FRAMES = 8
 _FAULT_HEADER = "=== daemon pid="
+# The daemon's stderr once it runs in the background (was /dev/null):
+# exceptions in threads and other output that skips the logging module.
+STDERR_LOG = "/var/log/shotgunEventDaemon/daemon_stderr.log"
+STDERR_LOG_MAX_BYTES = 5 * 1024 * 1024
+MAX_STDERR_LINES = 10
 _FAULT_THREAD_RE = re.compile(r"^(Current thread|Thread) 0x[0-9a-fA-F]+")
 _FAULT_NETWORK_RE = re.compile(r"ssl|socket|http|urllib|shotgun_api3")
 _FAULT_STDLIB_RE = re.compile(r"/lib/python3\.\d+/(?!site-packages)")
@@ -662,20 +668,86 @@ def enable_fault_dump(path: str = FAULT_LOG,
         lifetime), None when the file can't be opened.
     """
     import faulthandler
-    pid = os.getpid() if pid is None else pid
     try:
-        mode = "a"
-        if os.path.exists(path) and \
-                os.path.getsize(path) > FAULT_LOG_MAX_BYTES:
-            mode = "w"
-        handle = open(path, mode)
-        handle.write(f"{_FAULT_HEADER}{pid} started "
-                     f"{time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
+        trim_log(path, FAULT_LOG_MAX_BYTES)
+        handle = open(path, "a")
+        handle.write(pid_header(pid))
         handle.flush()
         faulthandler.enable(file=handle, all_threads=True)
         return handle
     except (OSError, ValueError, RuntimeError):
         return None
+
+
+def pid_header(pid: Optional[int] = None) -> str:
+    """The line that opens one daemon run's section in a shared log.
+
+    Args:
+        pid: Daemon pid, defaults to this process.
+
+    Returns:
+        str: E.g. ``=== daemon pid=12 started 2026-12-10 16:00:00 ===``.
+    """
+    pid = os.getpid() if pid is None else pid
+    return (f"{_FAULT_HEADER}{pid} started "
+            f"{time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
+
+
+def trim_log(path: str, max_bytes: int) -> None:
+    """Empty ``path`` when it grew over ``max_bytes`` (best effort)."""
+    try:
+        if os.path.getsize(path) > max_bytes:
+            with open(path, "w"):
+                pass
+    except OSError:
+        pass
+
+
+def read_pid_section(path: str, pid: Optional[int]) -> Optional[str]:
+    """Return what daemon ``pid`` wrote to a log with pid_header()s.
+
+    Args:
+        path: Log shared by every daemon run (fault dump, stderr).
+        pid: The daemon pid.
+
+    Returns:
+        str or None: The text after ``pid``'s header up to the next
+        header; None when ``pid`` has no section.
+    """
+    if pid is None:
+        return None
+    try:
+        with open(path, "r", errors="replace") as handle:
+            text = handle.read()
+    except OSError:
+        return None
+    start = text.rfind(f"{_FAULT_HEADER}{pid} ")
+    if start < 0:
+        return None
+    _header, _newline, section = text[start:].partition("\n")
+    end = section.find(_FAULT_HEADER)
+    return section[:end] if end >= 0 else section
+
+
+def read_stderr_tail(path: str, pid: Optional[int],
+                     max_lines: int = MAX_STDERR_LINES) -> List[str]:
+    """Last non-empty lines daemon ``pid`` wrote to its stderr log.
+
+    Catches what never reaches the logging module: exceptions in
+    threads (``Exception in thread ...``), warnings, C-level errors.
+
+    Args:
+        path: The stderr log (STDERR_LOG).
+        pid: The dead daemon pid.
+        max_lines: Lines kept from the end.
+
+    Returns:
+        list: Lines (empty when it wrote nothing).
+    """
+    section = read_pid_section(path, pid) or ""
+    lines = [line.rstrip()[:MAX_KERNEL_LINE_CHARS]
+             for line in section.splitlines() if line.strip()]
+    return lines[-max_lines:]
 
 
 def read_fault_dump(path: str, pid: Optional[int],
@@ -695,21 +767,9 @@ def read_fault_dump(path: str, pid: Optional[int],
         ``network`` (top frame of every other thread that was inside
         ssl/socket/http code); None when ``pid`` dumped nothing.
     """
-    if pid is None:
+    section = read_pid_section(path, pid)
+    if not section:
         return None
-    try:
-        with open(path, "r", errors="replace") as handle:
-            text = handle.read()
-    except OSError:
-        return None
-    marker = f"{_FAULT_HEADER}{pid} "
-    start = text.rfind(marker)
-    if start < 0:
-        return None
-    section = text[start:].split("\n", 1)[-1]
-    end = section.find(_FAULT_HEADER)
-    if end >= 0:
-        section = section[:end]
     fatal = next((line.strip() for line in section.splitlines()
                   if line.startswith("Fatal Python error")), None)
     if not fatal:

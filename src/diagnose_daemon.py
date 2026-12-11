@@ -1036,6 +1036,53 @@ def _dry_run_plugin_registration(plugin_file, sg):
         print(f"Dry-run check encountered an error:\n{traceback.format_exc()}")
 
 
+def _invoking_user():
+    """Who ran the diagnosis (the sudo caller when run with sudo)."""
+    try:
+        import daemon_actions
+        return daemon_actions.invoking_user()
+    except Exception:
+        return os.environ.get("SUDO_USER") or os.environ.get(
+            "USER", "unknown")
+
+
+def _post_report(header, report_path, report_text, broadcast=False):
+    """Post the report in this server's Slack session thread.
+
+    The session thread (bxl_triggers.common.slack_session) groups it
+    with the start, crashes and reloads it is diagnosing. With no open
+    session it goes flat to the channel as before, with the report
+    text as a fallback in case the upload fails.
+
+    Args:
+        header: The summary message.
+        report_path: The .txt report, attached.
+        report_text: The report text (flat fallback only).
+        broadcast: Also show the thread reply in the channel.
+
+    Returns:
+        tuple: (Slack response, ``"session thread"`` or ``"flat"``).
+    """
+    from bxl_triggers.common import slack_msj
+    try:
+        from bxl_triggers.common import slack_session
+        session = slack_session.current_session()
+    except Exception:
+        session = None
+    if session is not None and \
+            session.channel_id == LOG_PIPE_TRIGGERS_CHANNEL_ID:
+        response = session.reply(header, broadcast=broadcast,
+                                 file_path=report_path)
+        if response and response.get("ok"):
+            return response, "session thread"
+    return slack_msj.send_slack_message_to_channel(
+        header,
+        LOG_PIPE_TRIGGERS_CHANNEL_ID,
+        file_path=report_path,
+        raw_message=report_text,
+    ), "flat"
+
+
 def _write_and_send_diagnostic_report(
     report_text, send_slack=True, target_plugin=None, applied_repairs=None
 ):
@@ -1084,8 +1131,10 @@ def _write_and_send_diagnostic_report(
     ]
     status_icon = ":warning:" if warning_lines else ":stethoscope:"
     slack_header = (
-        f"{status_icon} *Daemon Diagnostic Report*\n"
+        f"{status_icon} *Daemon Diagnostic Report* · "
+        f"{datetime.datetime.now().strftime('%H:%M:%S')}\n"
         f"     • *Site:* `{site_name}` (`{hostname}` / `{domain}`)\n"
+        f"     • *Run by:* `{_invoking_user()}`\n"
         f"     • *Warnings detected:* `{len(warning_lines)}`"
     )
     if target_plugin:
@@ -1100,16 +1149,12 @@ def _write_and_send_diagnostic_report(
         slack_header += f"\n     • *Summary:*\n{preview}"
 
     try:
-        from bxl_triggers.common import slack_msj
-        response = slack_msj.send_slack_message_to_channel(
-            slack_header,
-            LOG_PIPE_TRIGGERS_CHANNEL_ID,
-            file_path=report_path,
-            raw_message=report_text,
-        )
+        response, where = _post_report(
+            slack_header, report_path, report_text,
+            broadcast=bool(applied_repairs))
         if response and response.get("ok"):
-            print(f"Diagnostic .txt sent to Slack channel #log-pipe-triggers "
-                  f"({LOG_PIPE_TRIGGERS_CHANNEL_ID}).")
+            print(f"Diagnostic .txt sent to Slack #log-pipe-triggers "
+                  f"({LOG_PIPE_TRIGGERS_CHANNEL_ID}, {where}).")
         else:
             print(f"Slack upload returned non-ok response: {response}")
     except Exception:
